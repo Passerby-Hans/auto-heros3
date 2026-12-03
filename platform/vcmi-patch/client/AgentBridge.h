@@ -63,4 +63,18 @@ public:
 	/// the puzzle-map window opened by visiting an obelisk is shown for a moment and then
 	/// closed automatically instead of waiting for a click that an agent cannot make.
 	static void notePuzzleMap();
+
+	/// Record the result of a finished battle (winner/result/casualties) so state.json can
+	/// expose it after the battle, even when the battle interface and the result window are
+	/// already gone.  Called from BattleInterface::battleFinished before the result window.
+	static void noteBattleResult(int winner, int result, int mySide,
+	                             long long attackerLosses, long long defenderLosses);
+
+	/// Hero-to-hero exchange window (CExchangeWindow).  The server only accepts ArrangeStacks
+	/// between two armies while its CGarrisonDialogQuery for exactly that pair is active (heroes
+	/// meeting on the map) or while both heroes visit the same town, so the bridge has to know
+	/// the pending query id: closing the window must answer it, otherwise the server keeps the
+	/// query open and the next end_turn is swallowed.  Called from
+	/// CPlayerInterface::heroExchangeStarted before the window is created.
+	static void noteHeroExchangeWindow(int hero1, int hero2, int queryID);
 };

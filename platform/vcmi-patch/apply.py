@@ -199,13 +199,41 @@ def patch_battle_debug() -> None:
     patch_text(cpp,
                '\tif(!settings["session"]["headless"].Bool())\n\t{\n\t\tif(att || def)\n\t\t{\n'
                '\t\t\tCPlayerInterface::battleInt = std::make_shared<BattleInterface>',
-               '\tlogGlobal->info("[battle-debug] att=%d def=%d quickCombat=%d forceQuickCombat=%d autoFight=%d", '
+               '\tlogGlobal->info("[battle-debug] att=%d def=%d quickCombat=%d forceQuickCombat=%d '
+               'autoFight=%d left=%s right=%s hasLeft=%d hasRight=%d humLeft=%d humRight=%d", '
                'att ? 1 : 0, def ? 1 : 0, settings["adventure"]["quickCombat"].Bool() ? 1 : 0, '
                'settings["adventure"]["forceQuickCombat"].Bool() ? 1 : 0, '
-               '(att && att->isAutoFightOn) || (def && def->isAutoFightOn) ? 1 : 0);\n'
+               '(att && att->isAutoFightOn) || (def && def->isAutoFightOn) ? 1 : 0, '
+               'leftSide.color.toString().c_str(), rightSide.color.toString().c_str(), '
+               'playerint.count(leftSide.color) ? 1 : 0, playerint.count(rightSide.color) ? 1 : 0, '
+               'playerint.count(leftSide.color) ? (playerint.at(leftSide.color)->human ? 1 : 0) : -1, '
+               'playerint.count(rightSide.color) ? (playerint.at(rightSide.color)->human ? 1 : 0) : -1);\n'
                '\tif(!settings["session"]["headless"].Bool())\n\t{\n\t\tif(att || def)\n\t\t{\n'
                '\t\t\tCPlayerInterface::battleInt = std::make_shared<BattleInterface>',
                'battle debug log')
+
+
+def patch_battle_only_tactical() -> None:
+    """Opt out of VCMI's forced quick combat for battle-only maps.
+
+    `CPlayerInterface::battleStart` enables the auto-fighting AI whenever
+    `settings["adventure"]["quickCombat"]` is on **or the map is a battle-only map**, so the stock
+    "battle only" lobby mode is a simulator that resolves the battle on its own.  For the agent
+    battle test harness we want to play the battle tactically (deployment/spells/moves) while
+    keeping stock behaviour for a human player: the launcher exports
+    AUTO_HEROS3_BATTLE_ONLY_TACTICAL=1 only for battle-only sessions.
+    """
+    cpp = TARGET / 'client' / 'CPlayerInterface.cpp'
+    patch_text(cpp,
+               '\tbool useQuickCombat = settings["adventure"]["quickCombat"].Bool() '
+               '|| GAME->map().getMap()->battleOnly;',
+               '\t// VCMI forces quick combat for battle-only maps; the agent test harness opts out\n'
+               '\t// with AUTO_HEROS3_BATTLE_ONLY_TACTICAL=1 so the battle can actually be played.\n'
+               '\tstatic const bool battleOnlyTactical =\n'
+               '\t\tstd::getenv("AUTO_HEROS3_BATTLE_ONLY_TACTICAL") != nullptr;\n'
+               '\tbool useQuickCombat = settings["adventure"]["quickCombat"].Bool()\n'
+               '\t\t|| (GAME->map().getMap()->battleOnly && !battleOnlyTactical);',
+               'battle-only tactical opt-in')
 
 
 def patch_debug_cheat() -> None:
@@ -696,6 +724,254 @@ def patch_puzzle_map_window() -> None:
                'puzzle map window')
 
 
+def patch_battle_teardown_guard() -> None:
+    """Do not crash when a battle packet arrives after the client battle interface is gone.
+
+    Symptom (crash dump from the 2026-11-14 showcase run): access violation reading address 0x1b0
+    inside BattleInterface::startAction, reached from CPlayerInterface::actionStarted on the
+    network thread.  battleInt was null, so `battleInt->startAction(...)` dereferenced a null
+    `this`; battleInt is reset by BattleInterface::battleFinished() right after the result window
+    is dismissed, and a late packet of the same battle then hits every battle event handler.
+
+    Every handler that uses BATTLE_EVENT_POSSIBLE_RETURN dereferences battleInt, so the macro
+    now refuses to run without it (auto-combat is expected to have no battle interface and stays
+    silent).  battleEnd() needs its own branch: dropping the result must still answer the result
+    query, otherwise the server waits for it forever.  activeStack() already had a null branch
+    but fell through into the dereference - add the missing return.
+    """
+    cpp = TARGET / 'client' / 'CPlayerInterface.cpp'
+    patch_text(cpp,
+               '#define BATTLE_EVENT_POSSIBLE_RETURN\tif (GAME->interface() != this) return; '
+               'if (isAutoFightOn && !battleInt) return',
+               '// Every battle event handler below dereferences battleInt.  A packet belonging '
+               'to a battle can\n'
+               '// still be dispatched after the client battle interface for it was already torn '
+               'down: when the\n'
+               '// result window is closed programmatically, battleFinished() resets battleInt '
+               'while the server\n'
+               '// may still have packets of that same battle in flight.  Dereferencing the null '
+               'interface used to\n'
+               '// crash the client (observed: access violation reading address 0x1b0 inside\n'
+               '// BattleInterface::startAction, reached from CPlayerInterface::actionStarted).  '
+               'Late events are\n'
+               '// therefore ignored.  Auto-combat legitimately runs without a battle interface, '
+               'so stay silent\n'
+               '// there.\n'
+               '#define BATTLE_EVENT_POSSIBLE_RETURN \\\n'
+               '\tif (GAME->interface() != this) return; \\\n'
+               '\tif (!battleInt) { \\\n'
+               '\t\tif (!isAutoFightOn && !autofightingAI) \\\n'
+               '\t\t\tlogGlobal->error("Battle event %s received with no client battle '
+               'interface; ignoring", __func__); \\\n'
+               '\t\treturn; \\\n'
+               '\t}',
+               'battle event null interface guard')
+    patch_text(cpp,
+               '\tBATTLE_EVENT_POSSIBLE_RETURN;\n\n\tbattleInt->battleFinished(*br, queryID);\n}',
+               '\tif (GAME->interface() != this)\n'
+               '\t\treturn;\n\n'
+               '\tif (!battleInt)\n'
+               '\t{\n'
+               '\t\t// The result of a battle whose client battle interface is already gone: the '
+               'result window\n'
+               '\t\t// was dismissed while packets of this battle were still in flight.  Answer '
+               'the pending\n'
+               '\t\t// result query so the server is not left waiting for it, and drop the visual '
+               'result\n'
+               '\t\t// instead of dereferencing a null interface.\n'
+               '\t\tlogGlobal->error("battleEnd received with no client battle interface; '
+               'answering result query");\n'
+               '\t\tif (queryID != QueryID::NONE)\n'
+               '\t\t\tcb->selectionMade(0, queryID);\n'
+               '\t\treturn;\n'
+               '\t}\n\n'
+               '\tbattleInt->battleFinished(*br, queryID);\n}',
+               'battleEnd null interface guard')
+    patch_text(cpp,
+               '\tassert(battleInt);\n'
+               '\tif(!battleInt)\n'
+               '\t{\n'
+               '\t\t// probably battle is finished already\n'
+               '\t\tcb->battleMakeUnitAction(battleID, BattleAction::makeDefend(stack));\n'
+               '\t}\n\n'
+               '\tbattleInt->stackActivated(stack);',
+               '\tassert(battleInt);\n'
+               '\tif(!battleInt)\n'
+               '\t{\n'
+               '\t\t// probably battle is finished already\n'
+               '\t\tcb->battleMakeUnitAction(battleID, BattleAction::makeDefend(stack));\n'
+               '\t\treturn;\n'
+               '\t}\n\n'
+               '\tbattleInt->stackActivated(stack);',
+               'activeStack null interface return')
+    # battleStart runs before the battle interface exists (CClient::battleStarted calls the
+    # battleStart handlers first and creates CPlayerInterface::battleInt afterwards), so it must
+    # keep its own active-interface check without the null-interface guard above.
+    patch_text(cpp,
+               '\twaitForAllDialogs();\n\n'
+               '\tBATTLE_EVENT_POSSIBLE_RETURN;\n'
+               '}\n\n'
+               'void CPlayerInterface::battleUnitsChanged',
+               '\twaitForAllDialogs();\n\n'
+               '\t// battleStart is dispatched before CClient::battleStarted() creates the client '
+               'battle\n'
+               '\t// interface, so battleInt is legitimately null here; only the '
+               'active-interface check matters.\n'
+               '\tif (GAME->interface() != this)\n'
+               '\t\treturn;\n'
+               '}\n\n'
+               'void CPlayerInterface::battleUnitsChanged',
+               'battleStart keep active-interface only')
+
+
+def patch_battle_start_grace() -> None:
+    """Test-only recording hook: hold the first battle turn after BattleStart.
+
+    BattleStart has been broadcast, the client already shows the initial formation, but the
+    first turn has not started.  Battle-only sessions hold for 20 s so the native recorder can
+    start before any action; AUTO_HEROS3_BATTLE_START_GRACE_MS overrides the hold (0 disables).
+    Idempotent: the generated block is wrapped in A3_BATTLE_START_GRACE_V2 markers and any
+    earlier variant is replaced, so re-running apply.py never duplicates the local variable.
+    """
+    cpp = TARGET / 'server' / 'battles' / 'BattleProcessor.cpp'
+    patch_text(cpp,
+               '#include "BattleProcessor.h"',
+               '#include "BattleProcessor.h"\n\n#include <chrono>\n#include <cstdlib>\n#include <thread>',
+               'battle start grace includes')
+    text = cpp.read_text(encoding='utf-8')
+    anchor = '\tflowProcessor->onBattleStarted(*battle);'
+    if anchor not in text:
+        log(f"WARN {cpp.name}: battle start anchor missing; grace not applied")
+        return
+    marker_start = text.find('\t// A3_BATTLE_START_GRACE_V2')
+    if marker_start == -1:
+        marker_start = text.find('\t// Test-only recording hold:')
+    if marker_start == -1:
+        marker_start = text.find('\t// BattleStart was broadcast;')
+    end = text.find(anchor, marker_start if marker_start != -1 else 0)
+    if marker_start == -1 or end == -1 or end < marker_start:
+        log(f"WARN {cpp.name}: grace insertion point not found")
+        return
+    block = (
+        '\t// A3_BATTLE_START_GRACE_V2: BattleStart was broadcast; the client already shows the\n'
+        '\t// initial formation, but the first turn has not started.  Battle-only sessions hold for\n'
+        '\t// 20 s so the native recorder can start before any action; AUTO_HEROS3_BATTLE_START_GRACE_MS\n'
+        '\t// overrides the hold (0 disables it).\n'
+        '\tint graceMs = gameHandler->gameState().getMap().battleOnly ? 20000 : 0;\n'
+        '\tif (const char * grace = std::getenv("AUTO_HEROS3_BATTLE_START_GRACE_MS"))\n'
+        '\t{\n'
+        '\t\ttry\n'
+        '\t\t{\n'
+        '\t\t\tgraceMs = std::stoi(grace);\n'
+        '\t\t}\n'
+        '\t\tcatch (...)\n'
+        '\t\t{\n'
+        '\t\t}\n'
+        '\t}\n'
+        '\tif (graceMs > 0)\n'
+        '\t\tstd::this_thread::sleep_for(std::chrono::milliseconds(graceMs));\n'
+    )
+    cpp.write_text(text[:marker_start] + block + text[end:], encoding='utf-8')
+    log(f'patched {cpp.relative_to(TARGET)} (battle start grace 20000 ms)')
+
+
+def patch_battle_result_capture() -> None:
+    """Expose the battle outcome (winner / normal / escape / surrender) to the bridge.
+
+    BattleResultWindow only remembers its own widgets, and the bridge state has no result once
+    the battle interface is torn down.  Note the BattleResult right before the window is built:
+    the client knows the winner even when the server-side battle state is already gone, and the
+    bridge keeps it in state.json for the MCP to report win/loss honestly.
+    """
+    cpp = TARGET / 'client' / 'battle' / 'BattleInterface.cpp'
+    patch_text(cpp,
+               '#include "BattleResultWindow.h"',
+               '#include "BattleResultWindow.h"\n#include "AgentBridge.h"',
+               'battle result include')
+    patch_text(cpp,
+               'void BattleInterface::battleFinished(const BattleResult& br, QueryID queryID)\n{\n'
+               '\tcheckForAnimations();\n'
+               '\tstacksController->setActiveStack(nullptr);\n',
+               'void BattleInterface::battleFinished(const BattleResult& br, QueryID queryID)\n{\n'
+               '\tcheckForAnimations();\n'
+               '\tstacksController->setActiveStack(nullptr);\n'
+               '\t{\n'
+               '\t\tconst BattleSide mySide = getBattle() ? getBattle()->battleGetMySide() : BattleSide::NONE;\n'
+               '\t\tlong long attackerLosses = 0, defenderLosses = 0;\n'
+               '\t\tfor (const auto & entry : br.casualties[BattleSide::ATTACKER])\n'
+               '\t\t\tattackerLosses += entry.second;\n'
+               '\t\tfor (const auto & entry : br.casualties[BattleSide::DEFENDER])\n'
+               '\t\t\tdefenderLosses += entry.second;\n'
+               '\t\tAgentBridge::noteBattleResult(static_cast<int>(br.winner),\n'
+               '\t\t\tstatic_cast<int>(br.result), static_cast<int>(mySide),\n'
+               '\t\t\tattackerLosses, defenderLosses);\n'
+               '\t}\n',
+               'battle result capture')
+    # The result window is modal; the frame tick already presses OK (autoDismissBattleResults).
+
+
+def patch_hero_exchange_window() -> None:
+    """Tell the bridge about the hero-exchange window and its pending server query.
+
+    CExchangeWindow is created for a CGarrisonDialogQuery the server opens when two heroes meet on
+    the map; its OK button closes the window *and* answers the query.  The bridge has to reproduce
+    that pair of actions from `close_window`, so it needs the query id before the window is built.
+    """
+    cpp = TARGET / 'client' / 'CPlayerInterface.cpp'
+    patch_text(cpp,
+               'void CPlayerInterface::heroExchangeStarted(ObjectInstanceID hero1, '
+               'ObjectInstanceID hero2, QueryID query)\n'
+               '{\n'
+               '\tEVENT_HANDLER_CALLED_BY_CLIENT;\n'
+               '\tENGINE->windows().createAndPushWindow<CExchangeWindow>(hero1, hero2, query);\n'
+               '}',
+               'void CPlayerInterface::heroExchangeStarted(ObjectInstanceID hero1, '
+               'ObjectInstanceID hero2, QueryID query)\n'
+               '{\n'
+               '\tEVENT_HANDLER_CALLED_BY_CLIENT;\n'
+               '\t// The bridge must know the pending query id: closing CExchangeWindow has to '
+               'answer it (its OK\n'
+               '\t// button sends selectionMade) or the server keeps waiting and the next '
+               'end_turn is swallowed.\n'
+               '\tAgentBridge::noteHeroExchangeWindow(hero1.getNum(), hero2.getNum(), '
+               'query.getNum());\n'
+               '\tENGINE->windows().createAndPushWindow<CExchangeWindow>(hero1, hero2, query);\n'
+               '}',
+               'hero exchange window note')
+
+
+def patch_crash_stack_trace() -> None:
+    """Diagnostic build patch: write a symbolized call stack next to the minidump.
+
+    VCMI's unhandled-exception filter writes a minidump plus a MessageBox, but a dump can only be
+    symbolized with the exact PDB of the binary that produced it, and rebuilding the client
+    replaces the PDB.  This patch walks the faulting thread with DbgHelp while the process is
+    still alive and writes function names and file:line into <exe>_crashinfo.txt.  It runs only on
+    the crash path, so normal play is unaffected.
+    """
+    cpp = TARGET / 'lib' / 'CConsoleHandler.cpp'
+    extra = (HERE / 'lib' / 'CConsoleHandler_crashstack.inc').read_text(encoding='utf-8').rstrip('\n')
+    patch_text(cpp,
+               '#include "CThreadHelper.h"\n\n#include <boost/stacktrace.hpp>',
+               '#include "CThreadHelper.h"\n\n'
+               '#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <string>\n\n'
+               '#include <boost/stacktrace.hpp>',
+               'crash trace includes')
+    patch_text(cpp,
+               '\tMessageBoxA(0, "VCMI has crashed. We are sorry. File with information about '
+               'encountered problem has been created.", "VCMI Crashhandler", MB_OK | MB_ICONERROR);\n'
+               '}\n\n#endif',
+               '\tMessageBoxA(0, "VCMI has crashed. We are sorry. File with information about '
+               'encountered problem has been created.", "VCMI Crashhandler", MB_OK | MB_ICONERROR);\n'
+               '}\n\n' + extra + '\n\n#endif',
+               'crash stack writer')
+    patch_text(cpp,
+               '#ifdef CREATE_MEMORY_DUMP\n\tcreateMemoryDump(&meinfo);\n#endif',
+               '#ifdef CREATE_MEMORY_DUMP\n\twriteCrashStackToFile(exception);\n'
+               '\tcreateMemoryDump(&meinfo);\n#endif',
+               'crash stack call')
+
+
 def main() -> int:
     if not TARGET.exists():
         print(f'VCMI source tree not found: {TARGET}', file=sys.stderr)
@@ -707,10 +983,16 @@ def main() -> int:
     patch_version_resources()
     patch_query_interception()
     patch_battle_debug()
+    patch_battle_only_tactical()
     patch_debug_cheat()
     patch_agent_ui()
     patch_recruitment_ui()
     patch_puzzle_map_window()
+    patch_battle_teardown_guard()
+    patch_battle_start_grace()
+    patch_battle_result_capture()
+    patch_hero_exchange_window()
+    patch_crash_stack_trace()
     log('done')
     return 0
 

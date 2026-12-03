@@ -43,7 +43,8 @@ class FakeSessionAgent:
 
     started = 0
 
-    def __init__(self, dirpath, map_name=None, log=False, display_index=None):
+    def __init__(self, dirpath, map_name=None, log=False, display_index=None,
+                 battle_only=None):
         self.dir = Path(dirpath)
         self.map_name = map_name
         self.display_index = display_index

@@ -238,7 +238,7 @@ def test_battle_round_record() -> None:
         # source guard: the live loop logs each order before appending it to the record
         source = (ROOT / 'src' / 'auto_heros3' / 'mcp' / 'server.py').read_text(encoding='utf-8')
         check('R7c battle_round logs each order with its round_id',
-              "'action': 'battle_attack'," in source and "'round_id': round_guard}" in source,
+              "'action': ledger_action," in source and "'round_id': round_guard}" in source,
               'order ledger')
 
 

@@ -77,6 +77,8 @@ from auto_heros3.runtime.context import RuntimeContext  # noqa: E402
 # recorder process handle / writable paths).  The historical module attributes are served by the
 # _ServerModule bridge at the bottom of this file, so fixtures patch the state that is read.
 _RUNTIME = RuntimeContext(paths=runtime_paths_from_env(ROOT))
+# Wall timestamp of the last battle outcome written to the overlay (dedupe across calls).
+_LAST_BATTLE_RESULT_TS: int | None = None
 # Admission is separate from each native run's stop lock. It covers the long
 # prepare/connect/start interval before a recorder handle can be published.
 _RECORDING_ADMISSION_LOCK = threading.Lock()
@@ -1854,7 +1856,8 @@ def session_start(map_name: str = 'Maps/Arrogance',
                   turn_time_seconds: int | None = None,
                   battle_time_seconds: int | None = None,
                   unit_time_seconds: int | None = None,
-                  display_index: int | None = None) -> dict:
+                  display_index: int | None = None,
+                  battle_only: dict | None = None) -> dict:
     """Start the owned VCMI client (explicit business action; tool discovery never does this).
 
     map_name: a scenario ("Maps/Arrogance", bare names get the Maps/ prefix) or a saved slot
@@ -1871,6 +1874,13 @@ def session_start(map_name: str = 'Maps/Arrogance',
       VDD on this host). When set, VCMI settings are patched before launch and restored on
       session_stop; the window is NOT moved off-screen and the off-screen watchdog is disabled.
       Default None preserves the legacy off-screen behavior.
+    battle_only: VCMI 纯战斗（Battle Only）测试模式。传入与大厅"纯战斗"页相同的
+      BattleOnlyModeStartInfo JSON（selectedTerrain / selectedTown / slots 里每个英雄的
+      selectedHero、selectedArmy(7 格，{"type":"core:gorgon","amount":10})、primSkillLevel、
+      secSkillLevel、spells、spellBook、warMachines），客户端即时生成一次性地图并直接开战；
+      战斗结束后服务端自动关闭（单场战斗专用）。传了该参数时 map_name 被强制为 "BattleOnly"，
+      普通开局选项 difficulty/player_color/starting_* 不适用。省略 selectedTown 表示
+      FactionID::ANY（两个英雄在野外直接对战，无城镇攻城）。
     Only options the map allows are applied; the client logs what actually became effective.
     A NEW scenario also rotates the logical run: the outgoing run's identity-chain files
     (segments/epochs/restores/recording_segments) are archived under archive/<old_run>/chain-<n>/
@@ -1878,7 +1888,14 @@ def session_start(map_name: str = 'Maps/Arrogance',
     (RESUMING a save keeps the chain - the restore receipt is the parent evidence).
     """
     target = (map_name or '').strip()
-    if target.startswith('Saves/') or target.lower().endswith('.vsgm1'):
+    if battle_only is not None or target in ('BattleOnly', 'Maps/BattleOnly'):
+        # VCMI battle-only test mode: the client generates a throw-away map from this JSON and
+        # starts the single battle it describes (server shuts down when the battle is over).
+        target = 'BattleOnly'
+        if battle_only is None:
+            battle_only = {}
+        _atomic_write_json(_dir() / 'battle_only.json', battle_only)
+    elif target.startswith('Saves/') or target.lower().endswith('.vsgm1'):
         pass  # reopen an existing save
     elif not target.startswith('Maps/'):
         target = 'Maps/' + target
@@ -1888,6 +1905,8 @@ def session_start(map_name: str = 'Maps/Arrogance',
                 'starting_bonus': starting_bonus, 'turn_time_seconds': turn_time_seconds,
                 'battle_time_seconds': battle_time_seconds,
                 'unit_time_seconds': unit_time_seconds}
+    if battle_only is not None:
+        explicit['battle_only'] = battle_only
     save_target: dict | None = None
     save_meta: dict | None = None
     sidecar: dict | None = None
@@ -1923,7 +1942,7 @@ def session_start(map_name: str = 'Maps/Arrogance',
     resolved: dict = {}
     errors: list[str] = []
     option_lines: dict = {}
-    if not resumed:
+    if not resumed and battle_only is None:
         resolved, option_lines, errors = _build_start_options({
             'difficulty': difficulty, 'player_color': player_color,
             'starting_town': starting_town, 'starting_hero': starting_hero,
@@ -1939,7 +1958,8 @@ def session_start(map_name: str = 'Maps/Arrogance',
                     'archive': _archive_summary(archive)}
         if option_lines:
             _write_start_options(option_lines)
-    a = VcmiAgent(str(_dir()), target, log=False, display_index=display_index)
+    a = VcmiAgent(str(_dir()), target, log=False, display_index=display_index,
+                  battle_only=battle_only)
     try:
         if not a.start():
             return {'ok': False, 'error': 'client did not start',
@@ -2935,7 +2955,7 @@ _VERIFIED_ACTIONS = {'build', 'recruit', 'recruit_hero', 'move', 'move_hero', 't
                      'end_turn', 'answer', 'battle_attack', 'battle_approach', 'battle_defend',
                      'battle_wait', 'battle_move', 'confirm_deployment',
                      'split', 'upgrade', 'market_trade',
-                     'cast_spell', 'battle_cast_spell'}
+                     'cast_spell', 'battle_cast_spell', 'buy_spellbook'}
 _BATTLE_ACTIONS = {'battle_attack', 'battle_approach', 'battle_defend', 'battle_wait',
                    'battle_move', 'confirm_deployment'}
 
@@ -3203,6 +3223,24 @@ def _precondition_error(cmd: str, args: dict, before: dict) -> str | None:
         if 'stack' in args and _battle_stack(battle, args['stack']) is None:
             return f'target stack {args["stack"]} is not visible in the battle state'
         return None
+    if cmd == 'buy_spellbook':
+        hero = _hero_entry(before, args.get('hero'))
+        town = _town_entry(before, args.get('town'))
+        if hero is None:
+            return f'hero {args.get("hero")} is not observable in the current state'
+        if town is None:
+            return f'town {args.get("town")} is not observable in the current state'
+        if hero.get('spellbook') is True:
+            return f'hero {args.get("hero")} already has a spellbook'
+        gold = (before.get('resources') or {}).get('gold')
+        if isinstance(gold, (int, float)) and gold < 500:
+            return f'not enough gold to buy a spellbook: need 500, have {gold}'
+        built = town.get('built')
+        if isinstance(built, list) and built and 0 not in {int(x) for x in built
+                                                          if isinstance(x, (int, float))}:
+            return (f'town {args.get("town")} has no Mage Guild I (building 0): '
+                    f'buy a spellbook in a town with a mage guild')
+        return None
     if cmd == 'recruit_hero':
         # 5D-4 root cause (live WIN run day1/day14, short game day1): the bridge answers OK for
         # recruit_hero because it only submits the async HireHero request, while the server's
@@ -3337,6 +3375,35 @@ def _verify_effect(action: str, args: dict, before: dict, after: dict) -> tuple[
                         f'town {args["town"]}: building {building} was already present before '
                         f'the action (cannot attribute it to this command)')
             return 'rejected', f'town {args["town"]}: building {building} absent after the action'
+        if action == 'buy_spellbook':
+            hero_before = _hero_entry(before, args.get('hero'))
+            hero_after = _hero_entry(after, args.get('hero'))
+            if hero_before is None or hero_after is None:
+                return 'unknown', f'hero {args.get("hero")} not observable in both observations'
+            if hero_before.get('spellbook') is True:
+                return 'rejected', f'hero {args.get("hero")} already had a spellbook before the action'
+            if hero_after.get('spellbook') is True:
+                def _spell_ids(hero):
+                    return {int(sp.get('id')) for sp in hero.get('spells') or []
+                            if isinstance(sp, dict) and sp.get('id') is not None}
+                gained = sorted(_spell_ids(hero_after) - _spell_ids(hero_before))
+                gold_before = (before.get('resources') or {}).get('gold')
+                gold_after = (after.get('resources') or {}).get('gold')
+                gold_text = (f'gold {gold_before}->{gold_after}'
+                             if isinstance(gold_before, (int, float))
+                             and isinstance(gold_after, (int, float)) else 'gold unknown')
+                return ('completed',
+                        f'spellbook acquired; spells {len(_spell_ids(hero_before))}'
+                        f'->{len(_spell_ids(hero_after))}'
+                        + (f' gained={gained}' if gained else '') + f'; {gold_text}')
+            gold_before = (before.get('resources') or {}).get('gold')
+            gold_after = (after.get('resources') or {}).get('gold')
+            if (isinstance(gold_before, (int, float)) and isinstance(gold_after, (int, float))
+                    and gold_after < gold_before):
+                return ('submitted', f'gold spent {gold_before}->{gold_after} but the spellbook '
+                        f'is not observable yet (do not retry: the purchase may already be paid)')
+            return ('rejected', f'hero {args.get("hero")} has no spellbook after the action '
+                    f'and no gold was spent')
         if action == 'recruit_hero':
             # A hero hire must show either a new hero in the list or the hire payment.  Merely
             # accepting the command is not completion (live: OK reply while nothing happened).
@@ -4090,7 +4157,8 @@ _ACTION_RETRY_SLEEP = 0.7
 # and multi-tile hero movement (the client animates tile by tile, so the final position can land
 # seconds later) a longer verification window so a slow refresh is not reported as "rejected".
 _SLOW_VERIFY_ACTIONS = {'build', 'recruit', 'recruit_hero', 'transfer', 'merge', 'end_turn',
-                        'move', 'move_hero', 'cast_spell', 'battle_cast_spell'}
+                        'move', 'move_hero', 'cast_spell', 'battle_cast_spell',
+                        'buy_spellbook'}
 _SLOW_RETRIES = 10
 _SLOW_RETRY_SLEEP = 0.6
 # recruit_hero goes through the tavern UI: the hire packet can be lost while the town screen is
@@ -4179,18 +4247,23 @@ def _ui_tree_window_classes() -> tuple[list[str], str]:
     return classes, ''
 
 
-def _verify_open_hero() -> tuple[str, str]:
-    """Verify CHeroWindow in the widget tree; leave it open (demo-friendly)."""
+def _verify_open_window(action: str, wanted: str) -> tuple[str, str]:
+    """Verify a client-side window through a fresh ui_tree dump; leave it open."""
     classes, error = _ui_tree_window_classes()
     if error:
-        return 'unknown', f'open_hero accepted but the window observation failed: {error}'
-    hero_windows = [cls for cls in classes if 'CHeroWindow' in cls]
-    if hero_windows:
+        return 'unknown', f'{action} accepted but the window observation failed: {error}'
+    matches = [cls for cls in classes if wanted in cls]
+    if matches:
         return ('completed',
-                f'hero screen opened (window={hero_windows[0]}); window left open - close it '
+                f'{wanted} opened (window={matches[0]}); window left open - close it '
                 f'with game_act("close_window") before sending other actions')
     return ('rejected',
-            f'bridge accepted but the ui_tree shows no CHeroWindow (windows={classes or "[]"})')
+            f'bridge accepted but the ui_tree shows no {wanted} (windows={classes or "[]"})')
+
+
+def _verify_open_hero() -> tuple[str, str]:
+    """Verify CHeroWindow in the widget tree; leave it open (demo-friendly)."""
+    return _verify_open_window('open_hero', 'CHeroWindow')
 
 
 @mcp.tool()
@@ -4237,6 +4310,28 @@ def game_act(action: str, args: dict | None = None, request_id: str | None = Non
     open_hero: opens the real hero screen for hero index `hero` (CHeroWindow).  The verifier reads
     the bridge ui_tree and requires a CHeroWindow; the window is left open on purpose so it can be
     photographed/recorded.  Close it with game_act("close_window") before sending other actions.
+
+    hero exchange (T41): the server only allows transfer/merge between two armies while the
+    CGarrisonDialogQuery for that exact pair is active (two heroes meet on the map - move one hero
+    onto the other with move_hero) or while both heroes visit the same town.  open_hero_exchange
+    (hero1, hero2) opens the real CExchangeWindow for the same-town case and is verified through
+    ui_tree; the map-meeting window opens by itself.  transfer/merge now refuse deterministically
+    with ERR exchange_not_allowed when the server would silently drop the packet.  Close the
+    exchange window with close_window: the bridge closes it and answers the pending query exactly
+    like its OK button (otherwise end_turn would be swallowed by the open query).
+
+    spell learning (all documented routes):
+      - move the hero onto/into a town with a Mage Guild: the server automatically calls
+        giveSpells() and learns the guild's available spells (requires a spellbook and enough
+        Wisdom).  open_town(town) / open_mage_guild(town) show the real windows and are verified
+        through ui_tree; close with close_window.
+      - buy_spellbook(town, hero): buys the 500g spellbook for a hero visiting that town's Mage
+        Guild; the same server request also learns all currently available guild spells.  The
+        verifier requires spellbook=true and (when observable) the gold debit / new spell IDs.
+      - Shrines, Pyramid, Scholar, Pandora's Box, Seer's Hut and map Events are visited with
+        move_hero and any query is answered with answer(value); the engine grants the spell
+        subject to the spellbook/Wisdom requirements.  Eagle Eye, the Scholar secondary skill and
+        equipment (Spell Scroll/Tomes/Spellbinder's Hat) are engine-driven, not extra actions.
 
     battle-specific: battle_attack takes a stack id plus an optional `mode` (auto|melee|shot);
     it performs a walk-and-attack or a legal shot and NEVER silently becomes a move - use
@@ -4461,12 +4556,16 @@ def game_act(action: str, args: dict | None = None, request_id: str | None = Non
     except Exception as exc:
         status = 'unknown'
         evidence = f'{type(exc).__name__}: {exc}'
-    if cmd == 'open_hero' and status == 'submitted':
-        # T40/C11: the post-condition of open_hero is a client window, not a state.json diff.
-        # Verify CHeroWindow through a read-only ui_tree dump; the window is deliberately left
-        # open (the 1080p demo records it), so closing is the caller's job (`close_window`).
-        # A bridge REJECTED/ERR reply is terminal and stays untouched above.
-        status, evidence = _verify_open_hero()
+    if cmd in ('open_hero', 'open_town', 'open_mage_guild', 'open_hero_exchange') \
+            and status == 'submitted':
+        # UI post-conditions have no state.json diff: verify the real client window through a
+        # read-only ui_tree dump.  The window is deliberately left open (for inspection and the
+        # recording); closing is the caller's job (`close_window`).  A bridge REJECTED/ERR reply
+        # is terminal and stays untouched above.
+        wanted = {'open_hero': 'CHeroWindow', 'open_town': 'CCastleInterface',
+                  'open_mage_guild': 'CMageGuildScreen',
+                  'open_hero_exchange': 'CExchangeWindow'}[cmd]
+        status, evidence = _verify_open_window(cmd, wanted)
     if cmd == 'recruit_hero' and status == 'submitted':
         # Tavern UI automation is timing sensitive: the hire packet may be lost while the town
         # screen is still closing.  Retry once, but only when neither payment nor a new hero was
@@ -4601,6 +4700,14 @@ def game_act(action: str, args: dict | None = None, request_id: str | None = Non
     return result
 
 
+def _battle_result(st: dict | None) -> dict | None:
+    """Validated battle outcome published by the bridge (winner / result / casualties)."""
+    result = ((st or {}).get('battle_result') or {})
+    if not isinstance(result, dict) or not result.get('valid'):
+        return None
+    return result
+
+
 def _battle_summary(st: dict) -> dict | None:
     battle = (st.get('battle') or {}) if st else {}
     if not battle.get('active'):
@@ -4634,6 +4741,7 @@ def _order_status(res) -> tuple[str, str]:
 
 
 _BATTLE_ROUND_DEADLINE = 22.0
+_BATTLE_ROUND_WAIT = 18.0   # max wait for the enemy AI to finish a round
 
 
 def _battle_round_record(round_id: str, target, orders: list, status: str, unknown: int,
@@ -4654,22 +4762,104 @@ def _battle_round_record(round_id: str, target, orders: list, status: str, unkno
              'epoch': run.get('epoch')})
 
 
+def _enemy_hex(enemies: list, target_id: int):
+    """Map position of one enemy stack from the battle view (None when unknown)."""
+    for enemy in enemies or []:
+        if not isinstance(enemy, dict):
+            continue
+        if enemy.get('id') == target_id:
+            hex_pos = enemy.get('hex')
+            if isinstance(hex_pos, (list, tuple)) and len(hex_pos) >= 2:
+                try:
+                    return int(hex_pos[0]), int(hex_pos[1])
+                except (TypeError, ValueError):
+                    return None
+    return None
+
+
+def _best_move_hex(move_hexes, target_hex):
+    """Closest reachable hex to `target_hex` (ties resolved deterministically)."""
+    if not target_hex:
+        return None
+    best, best_dist = None, None
+    for entry in move_hexes or []:
+        if not isinstance(entry, (list, tuple)) or len(entry) < 2:
+            continue
+        try:
+            hx, hy = int(entry[0]), int(entry[1])
+        except (TypeError, ValueError):
+            continue
+        dist = (hx - target_hex[0]) ** 2 + (hy - target_hex[1]) ** 2
+        if best_dist is None or dist < best_dist or (dist == best_dist and (hx, hy) < best):
+            best, best_dist = (hx, hy), dist
+    return best
+
+
+def _battle_finished_error(exc: BaseException) -> bool:
+    """The battle-only server shuts down after the battle; the state file then reports
+    in_game=false (StaleStateError) and that is a normal end, not an execution error."""
+    text = str(exc).lower()
+    return 'in_game=false' in text or type(exc).__name__.lower() == 'stalestateerror'
+
+
+def _read_battle_actions(agent) -> dict:
+    """Run the read-only battle_actions command and parse the bridge's legal-action dump."""
+    try:
+        result = agent.execute('battle_actions', verify=None, result_timeout=10)
+    except Exception:  # noqa: BLE001 - a missing dump only disables the fallback
+        return {}
+    if _bridge_rejected(result):
+        return {}
+    if str(getattr(result, 'status', '') or '').upper() in ('UNKNOWN', 'NOT_SENT'):
+        return {}
+    try:
+        return json.loads((_dir() / 'battle_actions.json').read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
 @mcp.tool()
 @_serialized_mutation('battle_round')
 def battle_round(target: int | None = None, allow_auto_answer: bool = False,
-                 allow_auto_enter: bool = False, allow_retarget: bool = False) -> dict:
-    """Let the model lead exactly one battle round: it picks `target`, the tool issues that
-    order for every friendly stack that still has to act this round.
+                 allow_auto_enter: bool = False, allow_retarget: bool = False,
+                 allow_move: bool = True, allow_defend: bool = True,
+                 rounds: int = 1, thought: str | None = None) -> dict:
+    """Let the model lead battle rounds: it picks `target`; the tool issues the matching order for
+    every friendly stack that still has to act, and finishes the whole round without stopping on
+    unreachable stacks.
 
-    The LLM stays the decision maker (which enemy to focus, when to switch); the tool only
-    removes the per-stack bookkeeping so a full battle fits into a sane number of calls.
-    Safety defaults: it does NOT answer a query, does NOT auto-enter deployment and does NOT
-    silently retarget; when such a decision point is reached the round stops with
-    status='interrupted' and sends nothing further.  Pass the allow_* flags to opt in.
+    Fallbacks (all opt-out): when the chosen target cannot be attacked, the stack is sent to the
+    reachable hex closest to that target (`allow_move`); when no move is available (war machines
+    such as the ballista / ammo cart / first aid tent) the stack defends (`allow_defend`).  These
+    are moves toward the SAME target - never a silent retarget.  With `allow_retarget=True` the
+    tool first reads the bridge's legal-action dump and attacks a legal target directly (no blind
+    rejected attacks), which is the explicit retarget opt-in.
+
+    Transient bridge races (`not_my_turn` while the after-state is still catching up) are retried a
+    few times instead of ending the round.
+
+    `rounds` (1..10) plays that many consecutive friendly rounds in one call; the tool waits for
+    the enemy AI between rounds and stops early on any interrupt/deadline.
+
+    For an LLM-driven battle where thoughts/reactions matter, pass **rounds=1**: one call acts
+    until the enemy takes over, so the caller sees the enemy's turn (including area spells and
+    casualties) before deciding the next action.  Larger values batch several rounds inside one
+    call; enemy actions in the middle then cannot be reacted to until the call returns (this is
+    why a rounds=5 call once ended in a silent defeat).
+
+    Safety defaults are unchanged: it does NOT answer a query, does NOT auto-enter deployment and
+    does NOT silently retarget; reaching such a decision point stops with status='interrupted'.
     ok is True only when at least one order was VERIFIED and no order ended up unknown.
+
+    thought: 2-5 sentences of detailed Chinese reasoning for the recording's large "思考" panel
+    *before* the round runs.  Like game_act(thought=...), it is written to <state>/overlay.jsonl;
+    the scripted batch harness cannot produce real LLM reasoning, so a scripted long test shows an
+    empty 思考 panel unless the agent passes thought= on every call (or uses game_note).
     """
     if isinstance(target, bool) or (target is not None and not isinstance(target, int)):
         return {'ok': False, 'error': 'target must be an integer stack id', 'sent': False}
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or not 1 <= rounds <= 10:
+        return {'ok': False, 'error': 'rounds must be an integer between 1 and 10', 'sent': False}
     try:
         _require_lease()
     except RuntimeError as exc:
@@ -4681,176 +4871,388 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                 'hint': unresolved_error.get('hint')}
     agent = _agent()
     run = _run_identity()
+    thought_text = (thought or '').strip() if isinstance(thought, str) else ''
+    if len(thought_text) > 500:
+        thought_text = thought_text[:500]
+    if thought_text:
+        _overlay('thought', thought_text)
     round_guard = uuid.uuid4().hex[:12]
     acted: set = set()
     orders: list = []
     completed = 0
     unknown = 0
     landed_count = 0
-    need = None
+    moves = 0
+    defends = 0
+    transient_retries = 0
     interrupted = None
-    deadline = time.time() + _BATTLE_ROUND_DEADLINE
-    while time.time() < deadline:
-        try:
-            st = agent.state(timeout=10)
-        except Exception as exc:
-            interrupted = {'reason': 'state_error',
-                           'error': f'{type(exc).__name__}: {exc}'}
-            break
-        battle = st.get('battle') or {}
-        if not battle.get('active'):
-            break
-        if st.get('query'):
-            if not allow_auto_answer:
-                interrupted = {'reason': 'query_opened', 'query': st.get('query')}
+    battle_over = False
+    rounds_played = 0
+    # Only used for agent-driven calls (thought provided): if a single battle_round(rounds=N)
+    # call swallows a large portion of our army (e.g. an enemy area spell between our turns),
+    # stop and hand control back so the caller can write a reaction instead of silently
+    # continuing for the remaining rounds.  Scripted calls without a thought are unchanged.
+    baseline_ours = None
+    deadline = time.time() + min(_BATTLE_ROUND_DEADLINE * rounds, 120.0)
+    stall_since = None
+
+    def _verify_landed(result, before_signature):
+        """Poll the after-state briefly; report completed only when the battle really changed."""
+        after_lost = False
+        after_state = {}
+        for attempt in range(4):
+            try:
+                after_state = agent.state(timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                if _battle_finished_error(exc):
+                    # The last order ended the battle; the state file is gone by design.
+                    return result, 'completed', 'battle ended (state in_game=false)'
+                after_state = {}
+                after_lost = True
                 break
-            agent.execute('answer 0', verify=None, result_timeout=10)
-            time.sleep(0.4)
-            continue
-        if battle.get('active_stack') == -1:
-            if not allow_auto_enter:
-                interrupted = {'reason': 'deployment'}
+            after_battle = (after_state.get('battle') or {}) if after_state else {}
+            after_signature = _battle_signature(after_battle)
+            if before_signature is not None and after_signature != before_signature:
+                return result, 'completed', 'battle state changed (active stack / stack count / hex)'
+            if attempt < 3:
+                time.sleep(0.3)
+        if after_lost:
+            # The order may or may not have landed; never report a completion that was not seen.
+            return result, 'unknown', 'after-state observation failed; battle outcome unknown'
+        return result, 'submitted', 'bridge accepted; no observable battle change yet'
+
+    while rounds_played < rounds and interrupted is None and not battle_over:
+        round_done = False
+        stall_since = None
+        while time.time() < deadline:
+            try:
+                st = agent.state(timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                if _battle_finished_error(exc):
+                    battle_over = True
+                    break
+                interrupted = {'reason': 'state_error',
+                               'error': f'{type(exc).__name__}: {exc}'}
                 break
-            agent.execute('key return', verify=None, result_timeout=10)
-            time.sleep(0.6)
-            continue
-        mine = battle.get('my_side')
-        active_id = battle.get('active_stack')
-        stacks = [stack for stack in battle.get('stacks') or [] if isinstance(stack, dict)]
-        if need is None:
-            need = len([stack for stack in stacks if stack.get('side') == mine])
-        if landed_count >= (need or 0):
-            break
-        if active_id in acted:
-            time.sleep(0.15)
-            continue
-        active = [stack for stack in stacks if stack.get('id') == active_id]
-        if not active or active[0].get('side') != mine:
-            time.sleep(0.2)
-            continue
-        enemies = [stack for stack in stacks if stack.get('side') != mine]
-        if not enemies:
-            break
-        usable = [enemy.get('id') for enemy in enemies]
-        if target in usable:
-            chosen = target
-        elif allow_retarget:
-            chosen = max(enemies, key=lambda stack: int(stack.get('count') or 0)).get('id')
-        else:
-            interrupted = {'reason': 'retarget_required', 'target': target,
-                           'enemy_ids': usable}
-            break
-        before_signature = _battle_signature(battle)
-        try:
-            result = agent.execute(f'battle_attack {chosen}', verify=None, result_timeout=10)
-        except Exception as exc:
-            interrupted = {'reason': 'bridge_error',
-                           'error': f'{type(exc).__name__}: {exc}'}
-            break
-        order_status, order_evidence = _order_status(result)
-        landed = order_status in ('submitted', 'completed')
-        if not landed and allow_retarget:
-            for enemy in sorted(enemies, key=lambda stack: -int(stack.get('count') or 0)):
-                if enemy.get('id') == chosen:
-                    continue
+            battle = st.get('battle') or {}
+            if not battle.get('active'):
+                battle_over = True
+                break
+            if thought_text:
+                stacks_now = [stack for stack in battle.get('stacks') or []
+                              if isinstance(stack, dict)]
+                ours_now = sum(int(stack.get('count') or 0) for stack in stacks_now
+                               if stack.get('side') == battle.get('my_side'))
+                if baseline_ours is None:
+                    baseline_ours = ours_now
+                elif baseline_ours and ours_now <= baseline_ours * 0.65:
+                    interrupted = {'reason': 'heavy_loss', 'ours_before': baseline_ours,
+                                   'ours_after': ours_now,
+                                   'detail': '我方在本次调用内损失超过 35%，返回控制以便反应'}
+                    _overlay('event', f'⚠ 我方 {baseline_ours} → {ours_now}（重损，返回控制）')
+                    break
+            if st.get('query'):
+                if not allow_auto_answer:
+                    interrupted = {'reason': 'query_opened', 'query': st.get('query')}
+                    break
+                agent.execute('answer 0', verify=None, result_timeout=10)
+                time.sleep(0.4)
+                continue
+            if battle.get('active_stack') == -1:
+                if not allow_auto_enter:
+                    interrupted = {'reason': 'deployment'}
+                    break
+                agent.execute('key return', verify=None, result_timeout=10)
+                time.sleep(0.6)
+                continue
+            mine = battle.get('my_side')
+            active_id = battle.get('active_stack')
+            stacks = [stack for stack in battle.get('stacks') or [] if isinstance(stack, dict)]
+            active = [stack for stack in stacks if stack.get('id') == active_id]
+            if not active or active[0].get('side') != mine:
+                round_done = True
+                break
+            if active_id in acted:
+                # The stack already acted but is still active (animation / closing window).
+                if stall_since is None:
+                    stall_since = time.time()
+                elif time.time() - stall_since > 1.5:
+                    # The order already landed but the active stack did not advance within the
+                    # grace window (slow animation).  End this round gracefully instead of
+                    # reporting an execution error; the caller can re-observe the battle.
+                    round_done = True
+                    break
+                time.sleep(0.2)
+                continue
+            stall_since = None
+            enemies = [stack for stack in stacks if stack.get('side') != mine]
+            if not enemies:
+                round_done = True
+                break
+            usable = [enemy.get('id') for enemy in enemies]
+            if target in usable:
+                chosen = target
+            elif allow_retarget:
+                chosen = max(enemies, key=lambda stack: int(stack.get('count') or 0)).get('id')
+            else:
+                interrupted = {'reason': 'retarget_required', 'target': target,
+                               'enemy_ids': usable}
+                break
+            before_signature = _battle_signature(battle)
+            action = 'attack'
+            result = None
+            order_status, order_evidence = 'rejected', 'no_action_attempted'
+            landed = False
+            hex_used = None
+            actions: dict = {}
+            # Retarget opt-in: read the legal-action dump first so a legal target is attacked
+            # directly (one read-only query) instead of sending N blind rejected attacks.
+            chosen_attack = chosen
+            legal_targets = []
+            if allow_retarget:
+                actions = _read_battle_actions(agent)
+                for entry in actions.get('targets') or []:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get('can_melee') or entry.get('walk') or entry.get('can_shoot'):
+                        legal_targets.append(entry)
+                preferred = next((entry for entry in legal_targets
+                                  if entry.get('id') == chosen), None)
+                if preferred is not None:
+                    chosen_attack = chosen
+                elif legal_targets:
+                    chosen_attack = max(legal_targets,
+                                        key=lambda entry: int(entry.get('count') or 0)).get('id')
+                else:
+                    chosen_attack = None
+            if chosen_attack is not None:
                 try:
-                    retry = agent.execute(f"battle_attack {enemy.get('id')}", verify=None,
-                                          result_timeout=10)
-                except Exception as exc:
+                    result = agent.execute(f'battle_attack {chosen_attack}', verify=None,
+                                           result_timeout=10)
+                except Exception as exc:  # noqa: BLE001
                     interrupted = {'reason': 'bridge_error',
                                    'error': f'{type(exc).__name__}: {exc}'}
                     break
-                retry_status, retry_evidence = _order_status(retry)
-                if retry_status in ('submitted', 'completed'):
-                    result, order_status, order_evidence = retry, retry_status, retry_evidence
-                    chosen = enemy.get('id')
-                    landed = True
+                order_status, order_evidence = _order_status(result)
+                landed = order_status in ('submitted', 'completed')
+                if landed:
+                    chosen = chosen_attack
+            if not landed and order_status == 'rejected' and order_evidence == 'not_my_turn':
+                # Transient state race: the bridge still thought another stack was active.
+                transient_retries += 1
+                if transient_retries > 4:
+                    interrupted = {'reason': 'not_my_turn', 'stack': active_id}
                     break
+                time.sleep(0.4)
+                continue
+            if not landed and order_status == 'rejected' and allow_move:
+                if not actions:
+                    actions = _read_battle_actions(agent)
+                best = _best_move_hex(actions.get('move_hexes'), _enemy_hex(enemies, chosen))
+                if best is not None:
+                    try:
+                        move_result = agent.execute(f'battle_move {best[0]} {best[1]}',
+                                                    verify=None, result_timeout=10)
+                    except Exception as exc:  # noqa: BLE001
+                        interrupted = {'reason': 'bridge_error',
+                                       'error': f'{type(exc).__name__}: {exc}'}
+                        break
+                    move_status, move_evidence = _order_status(move_result)
+                    if move_status in ('submitted', 'completed'):
+                        result, order_status, order_evidence = (move_result, move_status,
+                                                                move_evidence)
+                        action, landed, hex_used = 'move', True, best
+                    elif move_status == 'rejected' and move_evidence == 'not_my_turn':
+                        transient_retries += 1
+                        if transient_retries > 4:
+                            interrupted = {'reason': 'not_my_turn', 'stack': active_id}
+                            break
+                        time.sleep(0.4)
+                        continue
+            if not landed and order_status == 'rejected' and allow_defend:
+                # War machines (ballista / ammo cart / first aid tent) cannot attack or move on
+                # their own turn; defending is the legal pass and lets the round continue.
+                try:
+                    defend_result = agent.execute('battle_defend', verify=None,
+                                                  result_timeout=10)
+                except Exception as exc:  # noqa: BLE001
+                    interrupted = {'reason': 'bridge_error',
+                                   'error': f'{type(exc).__name__}: {exc}'}
+                    break
+                defend_status, defend_evidence = _order_status(defend_result)
+                if defend_status in ('submitted', 'completed'):
+                    result, order_status, order_evidence = (defend_result, defend_status,
+                                                            defend_evidence)
+                    action, landed = 'defend', True
+                elif defend_status == 'rejected' and defend_evidence == 'not_my_turn':
+                    transient_retries += 1
+                    if transient_retries > 4:
+                        interrupted = {'reason': 'not_my_turn', 'stack': active_id}
+                        break
+                    time.sleep(0.4)
+                    continue
+            if landed:
+                result, order_status, order_evidence = _verify_landed(result, before_signature)
+            rejected_interrupt = None
+            if not landed:
+                rejected_interrupt = {
+                    'reason': ('attack_not_legal' if 'cannot_' in order_evidence
+                               else 'order_rejected'),
+                    'stack': active_id, 'target': chosen, 'detail': order_evidence,
+                    'hint': ('call battle_actions() for legal targets/moves, then use '
+                             'battle_approach/battle_move/battle_wait/battle_defend explicitly'),
+                }
+            ledger_action = {'attack': 'battle_attack', 'move': 'battle_move',
+                             'defend': 'battle_defend'}[action]
+            order_record = {'stack': active_id, 'action': action, 'target': chosen,
+                            'status': order_status,
+                            'seq': getattr(result, 'seq', None) if result is not None else None,
+                            'evidence': order_evidence,
+                            'line': str(getattr(result, 'line', '') or '')[:120]}
+            if hex_used is not None:
+                order_record['hex'] = list(hex_used)
+            orders.append(order_record)
+            _ledger({'action': ledger_action,
+                     'args': {'stack': active_id, 'target': chosen, 'round_id': round_guard},
+                     'seq': order_record['seq'], 'accepted': bool(landed),
+                     'status': order_status, 'evidence': order_evidence,
+                     'run_id': run['run_id'], 'branch_id': run['branch_id'],
+                     'epoch': run.get('epoch')})
+            if landed:
+                acted.add(active_id)
+                transient_retries = 0
+                if order_status == 'completed':
+                    completed += 1
+                landed_count += 1
+                if action == 'move':
+                    moves += 1
+                elif action == 'defend':
+                    defends += 1
+            elif order_status == 'unknown':
+                unknown += 1
+            if order_status == 'unknown':
+                interrupted = {'reason': 'order_unknown', 'stack': active_id,
+                               'target': chosen, 'seq': order_record['seq'],
+                               'round_id': round_guard}
+                _set_unresolved({'action': 'battle_round', 'args': {'target': target},
+                                 'action_id': round_guard, 'request_id': None,
+                                 'seq': order_record['seq'], 'status': 'unknown',
+                                 'evidence': order_evidence, 'ts': time.time(),
+                                 'run_id': run['run_id'], 'branch_id': run['branch_id'],
+                                 'stack': active_id, 'order_target': chosen})
+                _overlay('event', '未决战斗命令（unknown）：后续动作已阻塞，需 resolve_unresolved')
+            _overlay('action', f'{ledger_action} {chosen} -> {order_status}')
+            if thought_text:
+                # 2026-11-24: the recording panel used to show the reasoning only once per
+                # battle_round() call (up to 5 rounds), which looked frozen.  Re-emit the
+                # LLM's thought with a compact step marker after every issued order so the
+                # 思考 panel visibly advances step by step.
+                _overlay('thought', f'{thought_text}  ·  第{len(orders)}步 {active_id} {action}')
             if interrupted is not None:
                 break
-        if landed:
-            after_lost = False
+            if rejected_interrupt is not None:
+                interrupted = rejected_interrupt
+                break
+            time.sleep(0.2)
+        if interrupted is not None or battle_over:
+            break
+        if not round_done and not acted:
+            # Nothing was acted in this inner pass (e.g. the battle ended in between).
+            break
+        rounds_played += 1
+        if rounds_played >= rounds:
+            break
+        # Wait for the next friendly round (the enemy AI still has to act).
+        acted = set()
+        next_ready = False
+        wait_deadline = min(deadline, time.time() + _BATTLE_ROUND_WAIT)
+        while time.time() < wait_deadline:
             try:
-                after_state = agent.state(timeout=10)
-            except Exception:
-                after_state = {}
-                after_lost = True
-            if not after_state:
-                after_lost = True
-            after_battle = (after_state.get('battle') or {}) if after_state else {}
-            after_signature = _battle_signature(after_battle)
-            if after_lost:
-                # Reading the after-state failed: the order may or may not have landed.  Never
-                # report a completion (or retry the order) that was not observed.
-                order_status = 'unknown'
-                order_evidence = 'after-state observation failed; battle outcome unknown'
-            elif before_signature is not None and after_signature != before_signature:
-                order_status = 'completed'
-                order_evidence = 'battle state changed (active stack / stack count / hex)'
-            else:
-                order_status = 'submitted'
-                order_evidence = 'bridge accepted; no observable battle change yet'
-        rejected_interrupt = None
-        if not landed:
-            # The bridge now refuses an illegal attack instead of silently walking.  Do not spin
-            # on the same stack: stop and let the caller pick an explicit action.
-            rejected_interrupt = {
-                'reason': ('attack_not_legal' if 'cannot_' in order_evidence
-                           else 'order_rejected'),
-                'stack': active_id, 'target': chosen, 'detail': order_evidence,
-                'hint': ('call battle_actions() for legal targets/moves, then use battle_approach/'
-                         'battle_move/battle_wait/battle_defend explicitly'),
-            }
-        orders.append({'stack': active_id, 'target': chosen, 'status': order_status,
-                       'seq': getattr(result, 'seq', None),
-                       'evidence': order_evidence,
-                       'line': str(getattr(result, 'line', '') or '')[:120]})
-        _ledger({'action': 'battle_attack',
-                 'args': {'stack': active_id, 'target': chosen, 'round_id': round_guard},
-                 'seq': getattr(result, 'seq', None), 'accepted': bool(landed),
-                 'status': order_status, 'evidence': order_evidence,
-                 'run_id': run['run_id'], 'branch_id': run['branch_id'],
-                 'epoch': run.get('epoch')})
-        acted.add(active_id)
-        if order_status == 'completed':
-            completed += 1
-            landed_count += 1
-        elif order_status == 'submitted':
-            landed_count += 1
-        elif order_status == 'unknown':
-            unknown += 1
-            # An unobserved order must not be retried blindly; stop the round and let the caller
-            # re-observe the battle state before deciding anything else.
-            interrupted = {'reason': 'order_unknown', 'stack': active_id,
-                           'target': chosen, 'seq': getattr(result, 'seq', None),
-                           'round_id': round_guard}
-            _set_unresolved({'action': 'battle_round', 'args': {'target': target},
-                             'action_id': round_guard, 'request_id': None,
-                             'seq': getattr(result, 'seq', None), 'status': 'unknown',
-                             'evidence': order_evidence, 'ts': time.time(),
-                             'run_id': run['run_id'], 'branch_id': run['branch_id'],
-                             'stack': active_id, 'order_target': chosen})
-            _overlay('event', '未决战斗命令（unknown）：后续动作已阻塞，需 resolve_unresolved')
-        _overlay('action', f'battle_attack {chosen} -> {order_status}')
-        if interrupted is not None:
+                st = agent.state(timeout=10)
+            except Exception as exc:  # noqa: BLE001
+                if _battle_finished_error(exc):
+                    # The battle ended while waiting for the next friendly round.
+                    battle_over = True
+                    break
+                interrupted = {'reason': 'state_error', 'error': 'state lost while waiting'}
+                break
+            battle = st.get('battle') or {}
+            if not battle.get('active'):
+                battle_over = True
+                break
+            if st.get('query'):
+                if not allow_auto_answer:
+                    interrupted = {'reason': 'query_opened', 'query': st.get('query')}
+                    break
+                agent.execute('answer 0', verify=None, result_timeout=10)
+                time.sleep(0.4)
+                continue
+            if battle.get('active_stack') == -1:
+                interrupted = {'reason': 'deployment'}
+                break
+            active_id = battle.get('active_stack')
+            mine = battle.get('my_side')
+            stacks = [stack for stack in battle.get('stacks') or [] if isinstance(stack, dict)]
+            active = [stack for stack in stacks if stack.get('id') == active_id]
+            if active and active[0].get('side') == mine:
+                next_ready = True
+                break
+            time.sleep(0.3)
+        if interrupted is not None or battle_over:
             break
-        if rejected_interrupt is not None:
-            interrupted = rejected_interrupt
+        if not next_ready:
+            interrupted = {'reason': 'next_round_timeout'}
             break
-        time.sleep(0.2)
     try:
         st = agent.state(timeout=10)
         if st:
             _record_events(st)
-    except Exception:
+    except Exception:  # noqa: BLE001
         st = {}
-    result = {'ok': completed > 0 and unknown == 0, 'orders': orders,
+    battle_outcome = None
+    if battle_over:
+        # The bridge notes BattleResult in BattleInterface::battleFinished before the result
+        # window appears; state.json keeps it even after in_game flips to false.  Poll briefly
+        # so a battle that ended during the last order is reported as win/lose, never silently.
+        for _attempt in range(12):
+            try:
+                raw = agent.raw_state(timeout=1.0)
+            except Exception:  # noqa: BLE001 - a missing file must not hide the round result
+                raw = None
+            candidate = _battle_result(raw)
+            if candidate:
+                battle_outcome = candidate
+                break
+            time.sleep(0.2)
+    result = {'ok': completed > 0 and unknown == 0 and interrupted is None, 'orders': orders,
               'accepted_orders': landed_count,
-              'completed': completed, 'unknown': unknown,
+              'completed': completed, 'unknown': unknown, 'moves': moves, 'defends': defends,
+              'transient_retries': transient_retries,
+              'rounds_played': rounds_played,
+              'thought': thought_text or None,
               'battle': _battle_summary(st)}
+    if battle_outcome:
+        result['battle_result'] = battle_outcome
+        result['outcome'] = battle_outcome.get('outcome')
+        # Overlay the outcome once per battle (the panel footer and result list show it).
+        global _LAST_BATTLE_RESULT_TS
+        ts = battle_outcome.get('ts')
+        if ts != _LAST_BATTLE_RESULT_TS:
+            _LAST_BATTLE_RESULT_TS = ts
+            won = bool(battle_outcome.get('we_won'))
+            label = '胜利' if won else ('平局' if battle_outcome.get('outcome') == 'draw' else '失败')
+            _overlay('result', f"战斗结果：{label}（winner={battle_outcome.get('winner')}, "
+                               f"my_side={battle_outcome.get('my_side')}, "
+                               f"result={battle_outcome.get('result_name')}, "
+                               f"损失 att={battle_outcome.get('attacker_losses')} "
+                               f"def={battle_outcome.get('defender_losses')}）")
+            _overlay('game_over', f"战斗结束：{label}")
     if interrupted is not None:
         result.update({'status': 'interrupted', 'reason': interrupted.get('reason'),
                        'interrupt': interrupted, 'ok': False})
+        if interrupted.get('reason') == 'heavy_loss':
+            result['loss_alert'] = {'ours_before': interrupted.get('ours_before'),
+                                    'ours_after': interrupted.get('ours_after')}
     else:
         result['status'] = ('completed' if result['ok'] else
                             ('unknown' if unknown else

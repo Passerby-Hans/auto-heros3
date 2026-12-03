@@ -144,7 +144,9 @@ def test_battle_round_refusal() -> None:
         fake = env.agent(FakeAgent([battle_state()],
                                    results=[bridge_err(1, 'cannot_attack target=2 '
                                                           'can_melee=0 walk=0 can_shoot=0')]))
-        res = M.battle_round(target=2)
+        # strict mode: no auto move/defend fallback (2026-11-18 default changed, see
+        # test_battle_round_fallback.py for the new fallback contract)
+        res = M.battle_round(target=2, allow_move=False, allow_defend=False)
         check('R1a refused attack interrupts the round',
               res.get('status') == 'interrupted'
               and (res.get('interrupt') or {}).get('reason') == 'attack_not_legal',

@@ -6,6 +6,8 @@ CLAUDE.md
 
 # local agent tooling config (ZCode sub-agent prompts; machine-specific)
 .zcode/
+# project-local agent skills (local agent tooling, not part of the product)
+.dsh/
 
 # VCMI track: third-party runtime/source, build trees, logs, imported game data
 vendor/

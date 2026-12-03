@@ -33,6 +33,8 @@
 #include "windows/GUIClasses.h"
 #include "windows/InfoWindows.h"
 #include "windows/CPuzzleWindow.h"
+#include "windows/CExchangeWindow.h"
+#include "lobby/BattleOnlyModeTab.h"
 #include "lobby/CLobbyScreen.h"
 #include "mainmenu/CMainMenu.h"
 #include "battle/BattleInterface.h"
@@ -111,11 +113,60 @@ enum class StartPhase { Idle, Reset, WaitLobby, PushMap, SendStart, Done, Failed
 StartPhase startPhase = StartPhase::Idle;
 std::string startMapName;
 std::shared_ptr<CMapInfo> startMapInfo;
+// Battle-only test mode: `--agent-start BattleOnly` builds a throw-away map from
+// <bridgeDir>/battle_only.json (VCMI's lobby "battle only" tab format) and starts the single
+// battle described there.  The map generates itself; no scenario file is needed.
+bool startBattleOnlyMode = false;
 int startTicks = 0;
 
 // main-thread heartbeat: lets the external agent tell "no dispatch happened"
 // apart from "the main loop is stuck"
 std::atomic<uint64_t> tickFrames{0};
+
+// Last finished battle.  BattleInterface::battleFinished() notes the result before the
+// victory/defeat window is shown, so state.json keeps the outcome after the battle interface
+// (and even after the result window) is gone.  Plain atomics: written on the GUI thread and
+// read from the same thread when state.json is rebuilt.
+std::atomic<bool> battleResultValid{false};
+std::atomic<int> battleResultWinner{-1};
+std::atomic<int> battleResultType{-1};
+std::atomic<int> battleResultMySide{-1};
+std::atomic<long long> battleResultLossesAttacker{0};
+std::atomic<long long> battleResultLossesDefender{0};
+std::atomic<int64_t> battleResultTs{0};
+
+std::string battleResultJson()
+{
+	if (!battleResultValid.load(std::memory_order_acquire))
+		return {};
+	const int winner = battleResultWinner.load();
+	const int result = battleResultType.load();
+	const int mySide = battleResultMySide.load();
+	const char * resultName = result == 0 ? "NORMAL" : result == 1 ? "ESCAPE" : result == 2 ? "SURRENDER" : "UNKNOWN";
+	const char * outcome = "unknown";
+	bool weWon = false;
+	if (winner == 2 || winner < 0)
+		outcome = "draw";
+	else if (mySide == winner)
+	{
+		outcome = "victory";
+		weWon = true;
+	}
+	else if (mySide >= 0)
+		outcome = "defeat";
+	return std::string(",\"battle_result\":{") +
+		"\"valid\":true" +
+		",\"winner\":" + std::to_string(winner) +
+		",\"result\":" + std::to_string(result) +
+		",\"result_name\":\"" + resultName + "\"" +
+		",\"my_side\":" + std::to_string(mySide) +
+		",\"we_won\":" + std::string(weWon ? "true" : "false") +
+		",\"outcome\":\"" + outcome + "\"" +
+		",\"attacker_losses\":" + std::to_string(battleResultLossesAttacker.load()) +
+		",\"defender_losses\":" + std::to_string(battleResultLossesDefender.load()) +
+		",\"ts\":" + std::to_string(battleResultTs.load()) +
+		"}";
+}
 
 
 std::string creatureName(int id)
@@ -1346,6 +1397,7 @@ std::string buildStateJson()
 	if (!cb)
 	{
 		s += "\"in_game\":false,\"ts\":" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+		s += battleResultJson();
 		s += "}";
 		return s;
 	}
@@ -1432,6 +1484,7 @@ std::string buildStateJson()
 	s += "," + queryJson();
 	s += "," + infoJson();
 	s += "," + battleJson();
+	s += battleResultJson();
 	s += "}";
 	return s;
 }
@@ -1597,6 +1650,15 @@ void doEndTurn()
 		appendResult("ERR no_game");
 		return;
 	}
+	// The hero-exchange window is backed by a CGarrisonDialogQuery that blocks ordinary packs:
+	// sending EndTurn while it is open is dropped by the server and the agent's turn silently does
+	// nothing ("end_turn swallowed by the window").  Refuse deterministically instead; the caller
+	// closes the window (which answers the query) and then ends the turn.
+	if (!ENGINE->windows().findWindows<CExchangeWindow>().empty())
+	{
+		appendResult("ERR window_open CExchangeWindow hint=close_window_first");
+		return;
+	}
 	cb->endTurn();
 	appendResult("OK end_turn");
 }
@@ -1614,6 +1676,51 @@ uint64_t townScreenCloseAt = 0;
 // moment so the recording contains it, then close it automatically.
 constexpr uint64_t PUZZLE_WINDOW_DWELL_FRAMES = 150; // ~2.5 s at 60 fps
 uint64_t puzzleWindowCloseAt = 0;
+
+// Hero-to-hero exchange.  The server accepts ArrangeStacks between two armies only while its
+// CGarrisonDialogQuery for exactly that pair is active, or while both heroes visit the same town
+// (CGameHandler::isAllowedExchange).  Without that precondition the packet is rejected server-side
+// and the client sees nothing - the old bridge reported OK and the stacks silently did not move.
+// CExchangeWindow is the window the server query arrives with; closing it must also answer the
+// query, otherwise the server waits for it and the next end_turn is swallowed.
+int heroExchangeQueryID = -1;
+int heroExchangeHero1 = -1;
+int heroExchangeHero2 = -1;
+
+bool heroExchangeWindowOpen()
+{
+	return !ENGINE->windows().findWindows<CExchangeWindow>().empty();
+}
+
+// Client-side mirror of CGameHandler::isAllowedExchange for the two cases the bridge supports.
+bool exchangeAllowedBetween(const CArmedInstance * a, const CArmedInstance * b)
+{
+	if (a == b)
+		return true;
+	const auto * ha = dynamic_cast<const CGHeroInstance *>(a);
+	const auto * hb = dynamic_cast<const CGHeroInstance *>(b);
+	if (ha && hb)
+	{
+		if (ha->id.getNum() == heroExchangeHero1 && hb->id.getNum() == heroExchangeHero2)
+			return heroExchangeQueryID > 0;
+		if (hb->id.getNum() == heroExchangeHero1 && ha->id.getNum() == heroExchangeHero2)
+			return heroExchangeQueryID > 0;
+		const auto * ta = ha->getVisitedTown();
+		const auto * tb = hb->getVisitedTown();
+		return ta != nullptr && ta == tb;
+	}
+	if (const auto * town = dynamic_cast<const CGTownInstance *>(a))
+	{
+		if (hb && (town->getVisitingHero() == hb || town->getGarrisonHero() == hb))
+			return true;
+	}
+	if (const auto * town = dynamic_cast<const CGTownInstance *>(b))
+	{
+		if (ha && (town->getVisitingHero() == ha || town->getGarrisonHero() == ha))
+			return true;
+	}
+	return false;
+}
 
 void closePuzzleWindow()
 {
@@ -1639,6 +1746,34 @@ bool townScreenOpenFor(const CGTownInstance * town)
 {
 	auto * player = GAME->interface();
 	return player && player->castleInt && player->castleInt->town == town;
+}
+
+// Open the real mage-guild window over an already-open town screen.  The UI's own
+// CCastleBuildings::enterMagesGuild() first shows a yes/no dialog when the visiting hero has no
+// spellbook; the agent needs a deterministic, non-modal way to inspect the guild (and to buy the
+// book separately), so this helper pushes CMageGuildScreen directly.  It deliberately leaves the
+// window open; the caller closes it with close_window_safe.
+bool openMageGuildWindow(const CGTownInstance * town)
+{
+	auto * player = GAME->interface();
+	if (!player || !player->castleInt || !town)
+		return false;
+	if (town->mageGuildLevel() <= 0)
+		return false;
+	// CMageGuildScreen's constructor argument is the *outer* guild background
+	// (clientInfo.guildBackground), not clientInfo.guildWindow (the inner spell-scroll image).
+	// Passing guildWindow here draws the small inner picture as the whole window, which is the
+	// misaligned/partial mage-guild UI seen in the 2026-11-14 showcase recording.
+	const auto & guildBackground = town->getTown()->clientInfo.guildBackground;
+	if (guildBackground.empty())
+		return false;
+	const size_t index = guildBackground.size() == 1
+		? 0
+		: static_cast<size_t>(town->mageGuildLevel() - 1);
+	if (index >= guildBackground.size())
+		return false;
+	ENGINE->windows().createAndPushWindow<CMageGuildScreen>(player->castleInt, guildBackground[index]);
+	return true;
 }
 
 // Opens the town screen exactly like a player double-clicking their town on the adventure map.
@@ -3080,6 +3215,13 @@ void doMerge(std::istringstream & in)
 		appendResult("ERR dst_slot_empty");
 		return;
 	}
+	if (!exchangeAllowedBetween(src, dst))
+	{
+		// The server would reject ArrangeStacks here and the client would see nothing (the old
+		// "OK but the stacks did not move").  Refuse deterministically instead.
+		appendResult("ERR exchange_not_allowed hint=open_hero_exchange_or_move_a_hero_onto_the_other");
+		return;
+	}
 	if (src->Slots().at(SlotID(srcSlot))->getCreatureID()
 		!= dst->Slots().at(SlotID(dstSlot))->getCreatureID())
 	{
@@ -3131,6 +3273,11 @@ void doTransfer(std::istringstream & in)
 	if (!src->Slots().count(SlotID(srcSlot)))
 	{
 		appendResult("ERR src_slot_empty");
+		return;
+	}
+	if (!exchangeAllowedBetween(src, dst))
+	{
+		appendResult("ERR exchange_not_allowed hint=open_hero_exchange_or_move_a_hero_onto_the_other");
 		return;
 	}
 	// a human player moves stacks between the town garrison and the visiting hero on the town
@@ -3335,6 +3482,107 @@ void doOpenTown(std::istringstream & in)
 	appendResult("OK open_town " + std::to_string(townIdx) + " name=" + towns[townIdx]->getNameTranslated());
 }
 
+// Open the town screen (if needed) and the mage-guild window.  This is the visual/read surface for
+// spell learning; buying the spellbook is a separate deterministic action (buy_spellbook).
+void doOpenMageGuild(std::istringstream & in)
+{
+	int townIdx = 0;
+	in >> townIdx;
+	auto cb = localCallback();
+	if (!cb)
+	{
+		appendResult("ERR no_game");
+		return;
+	}
+	auto towns = cb->getTownsInfo(true);
+	if (townIdx < 0 || townIdx >= static_cast<int>(towns.size()))
+	{
+		appendResult("ERR bad_town_index");
+		return;
+	}
+	const auto * town = towns[townIdx];
+	if (town->mageGuildLevel() <= 0)
+	{
+		appendResult("ERR no_mage_guild");
+		return;
+	}
+	if (!openTownScreen(town, false))
+	{
+		appendResult("ERR town_ui_unavailable");
+		return;
+	}
+	if (!openMageGuildWindow(town))
+	{
+		appendResult("ERR mage_guild_ui_unavailable");
+		return;
+	}
+	appendResult("OK open_mage_guild " + std::to_string(townIdx) + " name="
+		+ town->getNameTranslated());
+}
+
+// Buy the 500-gold spellbook for a hero visiting a town with a mage guild.  The server's
+// CGameHandler::buyArtifact() adds the book and immediately calls giveSpells(), so the guild's
+// currently available spells are learned (subject to Wisdom) in the same request.  This is the
+// same BuyArtifact packet the town's mage-guild yes/no dialog sends; pre-checks make the refusal
+// deterministic instead of relying on a client dialog.
+void doBuySpellbook(std::istringstream & in)
+{
+	int townIdx = 0;
+	int heroIdx = 0;
+	if (!(in >> townIdx >> heroIdx))
+	{
+		appendResult("ERR bad_args expected_town_hero");
+		return;
+	}
+	auto cb = localCallback();
+	if (!cb)
+	{
+		appendResult("ERR no_game");
+		return;
+	}
+	auto towns = cb->getTownsInfo(true);
+	if (townIdx < 0 || townIdx >= static_cast<int>(towns.size()))
+	{
+		appendResult("ERR bad_town_index");
+		return;
+	}
+	auto heroes = cb->getHeroesInfo();
+	if (heroIdx < 0 || heroIdx >= static_cast<int>(heroes.size()))
+	{
+		appendResult("ERR bad_hero_index");
+		return;
+	}
+	const auto * town = towns[townIdx];
+	const auto * hero = heroes[heroIdx];
+	if (hero->getVisitedTown() != town)
+	{
+		appendResult("ERR hero_not_visiting_town");
+		return;
+	}
+	if (!town->hasBuilt(BuildingID::MAGES_GUILD_1))
+	{
+		appendResult("ERR no_mage_guild");
+		return;
+	}
+	if (hero->hasSpellbook())
+	{
+		appendResult("ERR already_has_spellbook");
+		return;
+	}
+	if (cb->getResourceAmount(EGameResID::GOLD) < GameConstants::SPELLBOOK_GOLD_COST)
+	{
+		appendResult("ERR not_enough_gold");
+		return;
+	}
+	// Show the town for the recording, but do not open the modal mage-guild prompt: the purchase
+	// below is the exact BuyArtifact packet that prompt would send.
+	openTownScreen(town, true);
+	cb->buyArtifact(hero, ArtifactID::SPELLBOOK);
+	appendResult("OK buy_spellbook town=" + std::to_string(townIdx)
+		+ " hero=" + std::to_string(heroIdx)
+		+ " cost=" + std::to_string(GameConstants::SPELLBOOK_GOLD_COST));
+}
+
 void doOpenHero(std::istringstream & in)
 {
 	// T40/C11: open the *real* hero screen (the same window the player gets by clicking the hero
@@ -3363,6 +3611,65 @@ void doOpenHero(std::istringstream & in)
 	}
 	pi->openHeroWindow(heroes[heroIdx]);
 	appendResult("OK open_hero " + std::to_string(heroIdx) + " name=" + heroes[heroIdx]->getNameTranslated());
+}
+
+void doOpenHeroExchange(std::istringstream & in)
+{
+	// Open the real hero-exchange window (CExchangeWindow) between two of our heroes.
+	//  * both heroes visiting the same town: the UI opens this window directly (CCastleInterface
+	//    does exactly this call) - no server query is involved; the server allows the stack
+	//    moves because both heroes share the visited town.
+	//  * heroes meeting on the map: the server creates a CGarrisonDialogQuery and sends
+	//    ExchangeDialog, so the window opens by itself as soon as the meeting happens; there is
+	//    no client request that could re-create the query, therefore this command reports
+	//    already_open / exchange_not_available instead of pretending to have opened one.
+	int hero1 = -1, hero2 = -1;
+	in >> hero1 >> hero2;
+	auto cb = localCallback();
+	if (!cb)
+	{
+		appendResult("ERR no_game");
+		return;
+	}
+	auto heroes = cb->getHeroesInfo();
+	const int count = static_cast<int>(heroes.size());
+	if (hero1 < 0 || hero2 < 0 || hero1 >= count || hero2 >= count || hero1 == hero2)
+	{
+		appendResult("ERR bad_hero_index hero1=" + std::to_string(hero1)
+			+ " hero2=" + std::to_string(hero2) + " heroes=" + std::to_string(count));
+		return;
+	}
+	const auto * h1 = heroes[hero1];
+	const auto * h2 = heroes[hero2];
+	if (heroExchangeWindowOpen())
+	{
+		// Only claim "already open" when the open window really belongs to the requested pair;
+		// a window for another pair is not what the caller asked for.
+		const bool samePair = (h1->id.getNum() == heroExchangeHero1 && h2->id.getNum() == heroExchangeHero2)
+			|| (h1->id.getNum() == heroExchangeHero2 && h2->id.getNum() == heroExchangeHero1);
+		if (samePair)
+			appendResult("OK hero_exchange already_open");
+		else
+			appendResult("ERR exchange_window_open_for_other_pair open="
+				+ std::to_string(heroExchangeHero1) + "/" + std::to_string(heroExchangeHero2));
+		return;
+	}
+	auto * pi = localPlayerInterface();
+	if (!pi)
+	{
+		appendResult("ERR no_player_interface");
+		return;
+	}
+	const auto * town1 = h1->getVisitedTown();
+	const auto * town2 = h2->getVisitedTown();
+	if (town1 != nullptr && town1 == town2)
+	{
+		pi->showHeroExchange(h1->id, h2->id);
+		appendResult("OK hero_exchange " + std::to_string(hero1) + " " + std::to_string(hero2)
+			+ " mode=town town=" + town1->getNameTranslated());
+		return;
+	}
+	appendResult("ERR exchange_not_available hint=move_a_hero_onto_the_other_or_both_visiting_one_town");
 }
 
 void doKeyPress(std::istringstream & in)
@@ -3396,6 +3703,24 @@ void doCloseWindowSafe()
 	// UI automation must not blindly pop modal windows: some of them (e.g. hero exchange)
 	// submit a server query when closed through their own callbacks.  Only windows we know
 	// how to dismiss safely are popped here; anything else is reported as unsupported.
+	if (auto exchangeWindows = ENGINE->windows().findWindows<CExchangeWindow>(); !exchangeWindows.empty())
+	{
+		// CExchangeWindow's OK button does two things: close the window and answer the
+		// CGarrisonDialogQuery the server opened for the hero meeting.  Doing only the first is
+		// what used to leave the server waiting and swallow the next end_turn.
+		const int query = heroExchangeQueryID;
+		heroExchangeQueryID = -1;
+		heroExchangeHero1 = -1;
+		heroExchangeHero2 = -1;
+		exchangeWindows.front()->close();
+		if (query > 0)
+		{
+			if (auto cb = localCallback())
+				cb->selectionMade(0, QueryID(query));
+		}
+		appendResult("OK close_window_safe CExchangeWindow query=" + std::to_string(query));
+		return;
+	}
 	if (ENGINE->windows().count() <= 1)
 	{
 		// The adventure map / main menu is the only window left: never pop it.
@@ -3546,7 +3871,10 @@ void executeCommandLine(const std::string & line)
 	else if (op == "army_info") doArmyInfo(in);
 	else if (op == "click") doClick(in);
 	else if (op == "open_town") doOpenTown(in);
+	else if (op == "open_mage_guild") doOpenMageGuild(in);
+	else if (op == "buy_spellbook") doBuySpellbook(in);
 	else if (op == "open_hero") doOpenHero(in);
+	else if (op == "open_hero_exchange") doOpenHeroExchange(in);
 	else if (op == "key") doKeyPress(in);
 	else if (op == "ping") appendResult("OK ping");
 	else if (!op.empty() && op[0] != '#')
@@ -3829,6 +4157,40 @@ void verifyAndLogStartOptions()
 	appendResult(line);
 }
 
+// Build VCMI's battle-only test map from the "battleModeSettings" entry of the client's
+// persistentStorage (written by the launcher before start) and start the single battle it
+// describes.  The JSON has the exact format the lobby's battle-only tab persists:
+//   { "selectedTerrain": "core:dirt",
+//     "slots": [ {"selectedHero":"core:solmyr",
+//                 "selectedArmy":[{"type":"core:obsidianGargoyle","amount":10}, ...7 slots],
+//                 "primSkillLevel":[2,1,2,5],
+//                 "secSkillLevel":[{"skill":"core:wisdom","masteryLevel":"expert"}, ...8],
+//                 "spellBook":true, "warMachines":false,
+//                 "spells":["core:chainLightning"]},
+//                { ... second hero/army ... } ] }
+// (selectedTown omitted = FactionID::ANY = two heroes on the battlefield, no town siege.)
+// The tab itself loads+deserializes that settings entry, builds the throw-away map and sends
+// the start-game packet, so the bridge never needs its own JSON parser.
+bool startBattleOnlyFromSettings()
+{
+	try
+	{
+		auto tab = std::make_shared<BattleOnlyModeTab>();
+		tab->startBattle();
+		return true;
+	}
+	catch (const std::exception & e)
+	{
+		appendResult(std::string("ERR battle_only_failed ") + e.what());
+		return false;
+	}
+	catch (...)
+	{
+		appendResult("ERR battle_only_failed unknown");
+		return false;
+	}
+}
+
 void startGameStep()
 {
 	if (startPhase == StartPhase::Idle || startPhase == StartPhase::Done || startPhase == StartPhase::Failed)
@@ -3845,7 +4207,15 @@ void startGameStep()
 			const bool isSaveGame = startMapName.rfind("Saves/", 0) == 0
 				|| (startMapName.size() > 6
 					&& startMapName.compare(startMapName.size() - 6, 6, ".vsgm1") == 0);
-			if (isSaveGame)
+			if (startMapName == "BattleOnly")
+			{
+				// Battle-only test battle: no scenario file, the lobby tab builds the map.
+				startBattleOnlyMode = true;
+				GAME->server().resetStateForLobby(EStartMode::NEW_GAME, ESelectionScreen::newGame,
+					EServerMode::LOCAL, {});
+				appendResult("OK start_phase lobby (battle_only)");
+			}
+			else if (isSaveGame)
 			{
 				GAME->server().resetStateForLobby(EStartMode::LOAD_GAME, ESelectionScreen::loadGame,
 					EServerMode::LOCAL, {});
@@ -3894,6 +4264,21 @@ void startGameStep()
 
 	if (startPhase == StartPhase::PushMap)
 	{
+		if (startBattleOnlyMode)
+		{
+			if (startTicks == 0)
+			{
+				if (!startBattleOnlyFromSettings())
+				{
+					startPhase = StartPhase::Failed;
+					return;
+				}
+				startPhase = StartPhase::Done;   // BattleOnlyModeTab::startBattle sent the start game
+				appendResult("OK battle_only_started");
+			}
+			++startTicks;
+			return;
+		}
 		if (startTicks == 0 && startMapInfo)
 			GAME->server().setMapInfo(startMapInfo);
 		++startTicks;
@@ -4059,6 +4444,35 @@ void AgentBridge::notePuzzleMap()
 	appendResult("INFO puzzle_map_window (auto-close)");
 }
 
+void AgentBridge::noteBattleResult(int winner, int result, int mySide,
+	long long attackerLosses, long long defenderLosses)
+{
+	battleResultWinner.store(winner, std::memory_order_release);
+	battleResultType.store(result, std::memory_order_release);
+	battleResultMySide.store(mySide, std::memory_order_release);
+	battleResultLossesAttacker.store(attackerLosses, std::memory_order_release);
+	battleResultLossesDefender.store(defenderLosses, std::memory_order_release);
+	battleResultTs.store(static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+		std::chrono::system_clock::now().time_since_epoch()).count()), std::memory_order_release);
+	battleResultValid.store(true, std::memory_order_release);
+	appendResult("INFO battle_result winner=" + std::to_string(winner) +
+		" result=" + std::to_string(result) + " my_side=" + std::to_string(mySide));
+}
+
+void AgentBridge::noteHeroExchangeWindow(int hero1, int hero2, int queryID)
+{
+	if (!started.load())
+		return;
+	// Remember which server query this window answers so `close_window_safe` can do what the OK
+	// button does (close + selectionMade).  queryID < 0 means the window was opened client-side
+	// only (both heroes visiting one town): nothing to answer in that case.
+	heroExchangeQueryID = queryID;
+	heroExchangeHero1 = hero1;
+	heroExchangeHero2 = hero2;
+	appendResult("INFO hero_exchange_window hero1=" + std::to_string(hero1)
+		+ " hero2=" + std::to_string(hero2) + " query=" + std::to_string(queryID));
+}
+
 bool AgentBridge::handleTeleportDialog(const std::vector<std::string> & exits, bool impassable, int64_t askID)
 {
 	if (!started.load())
@@ -4109,4 +4523,3 @@ void AgentBridge::stop()
 {
 	stopping.store(true);
 }
-

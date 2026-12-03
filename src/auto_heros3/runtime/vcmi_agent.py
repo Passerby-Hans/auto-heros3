@@ -63,6 +63,10 @@ LOGDIR = ROOT / 'var' / 'logs' / 'vcmi'
 # display run patches video.displayIndex/fullscreen/resolution before launch and restores the
 # original bytes on stop; see _patch_video_settings/_restore_video_settings.
 VCMI_SETTINGS = Path.home() / 'Documents' / 'My Games' / 'vcmi' / 'config' / 'settings.json'
+# VCMI client persistent storage: the lobby battle-only tab persists its last
+# BattleOnlyModeStartInfo under "battleModeSettings" here.  The launcher writes that entry
+# before starting the client so `--agent-start BattleOnly` can build the requested battle.
+VCMI_PERSISTENT = Path.home() / 'Documents' / 'My Games' / 'vcmi' / 'config' / 'persistentStorage.json'
 SESSION_FILE = 'session.json'
 EPOCH_FILE = 'state_epoch.json'
 # Map names are embedded in a PowerShell -Command string; allow only inert characters.
@@ -196,9 +200,10 @@ class CommandResult:
 class VcmiAgent:
     def __init__(self, bridge_dir: Path | str = DEFAULT_BRIDGE, map_name: str | None = None,
                  offscreen: bool = True, log: bool = True, max_state_age: float = 3.0,
-                 display_index: int | None = None):
+                 display_index: int | None = None, battle_only: dict | None = None):
         self.dir = Path(bridge_dir).resolve()
         self.map_name = map_name
+        self.battle_only = battle_only if isinstance(battle_only, dict) else None
         self.display_index = None if display_index is None else int(display_index)
         self.offscreen = bool(offscreen) and self.display_index is None
         self.log = log
@@ -207,6 +212,8 @@ class VcmiAgent:
         self.hwnd: int | None = None
         self._settings_backup: tuple[Path, bytes] | None = None
         self._settings_backup_file = self.dir / 'vcmi-settings-backup.bin'
+        self._battle_backup: tuple[Path, bytes] | None = None
+        self._battle_backup_file = self.dir / 'vcmi-persistent-storage-backup.bin'
         self.audio_sink_path = self.dir / 'game-audio.raw'
         self.audio_ready_path = self.dir / 'audio-relay.ready'
         self.audio_relay_proc: subprocess.Popen | None = None
@@ -569,6 +576,7 @@ class VcmiAgent:
         # Recover a backup left by a crashed/previous MCP process before taking a new snapshot.
         if self.audio_driver not in ('disk', 'a3capture'):
             self._restore_video_settings()
+            self._restore_battle_settings()
             raise BridgeError(f'unsupported audio driver {self.audio_driver!r}')
         if self.audio_driver == 'a3capture':
             # A killed previous client may leave a stale ready marker; readiness
@@ -578,15 +586,18 @@ class VcmiAgent:
             except OSError:
                 pass
         self._restore_video_settings()
+        self._restore_battle_settings()
         if self.audio_driver == 'a3capture':
             self._ensure_private_sdl()
         else:
             self._restore_private_sdl()
         self._patch_video_settings()
+        self._patch_battle_settings()
         try:
             self._start_audio_relay()
         except Exception:
             self._restore_video_settings()
+            self._restore_battle_settings()
             raise
         if self.audio_driver == 'disk':
             audio_pipe_path = '\\\\.\\pipe\\' + str(self.audio_pipe_name)
@@ -596,8 +607,12 @@ class VcmiAgent:
             self.a3capture_file.parent.mkdir(parents=True, exist_ok=True)
             audio_env = (f"$env:SDL_AUDIODRIVER='{self.audio_driver}'; "
                          f"$env:A3CAPTURE_FILE={q(str(self.a3capture_file))}; ")
+        # Battle-only sessions are tactical, not VCMI's stock quick-combat simulation: the
+        # patched client only honours this switch for battle-only maps (see
+        # platform/vcmi-patch/apply.py patch_battle_only_tactical()).
+        battle_env = ("$env:AUTO_HEROS3_BATTLE_ONLY_TACTICAL='1'; " if self.battle_only else '')
         cmdline = (f"& {q(CONANRUN)}; "
-                   + audio_env +
+                   + audio_env + battle_env +
                    f"$env:AUTO_HEROS3_CHEAT_FILE={q(cheat_path)}; "
                    f"& {args[0]} " + ' '.join(args[1:]))
         self.proc = None
@@ -610,6 +625,7 @@ class VcmiAgent:
         except Exception:
             self._stop_audio_relay()
             self._restore_video_settings()
+            self._restore_battle_settings()
             raise
         self._print(f'[agent] launcher pid={self.proc.pid}')
         t0 = time.time()
@@ -646,6 +662,7 @@ class VcmiAgent:
             self._place_and_mute()
         except Exception:
             self._restore_video_settings()
+            self._restore_battle_settings()
             self._abort_start(client_pid=client_pid, create_time=create_time)
             raise
         if self.offscreen:
@@ -730,6 +747,7 @@ class VcmiAgent:
                 pass
         self._stop_audio_relay()
         self._restore_video_settings()
+        self._restore_battle_settings()
         self.proc = None
         self._rollback_failed_sdl_stage()
 
@@ -808,6 +826,70 @@ class VcmiAgent:
         except OSError as exc:                      # pragma: no cover - best effort
             self._print(f'[agent] WARNING: cannot restore VCMI settings: {exc}')
 
+    def _patch_battle_settings(self) -> None:
+        """Temporarily write the requested battle-only setup into persistentStorage.json.
+
+        VCMI's battle-only lobby tab keeps its last BattleOnlyModeStartInfo under the
+        "battleModeSettings" key of the client persistent storage and reuses it when the tab is
+        constructed.  `--agent-start BattleOnly` constructs that tab directly, so the launcher
+        injects the requested setup here (exact original bytes are restored on stop/abort).
+        """
+        if not self.battle_only:
+            return
+        if self._battle_backup is not None:
+            return
+        path = VCMI_PERSISTENT
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            raw = b'{}'
+        try:
+            text = raw.decode('utf-8-sig') or '{}'
+            # VCMI's JSON dialect allows comments (the stock persistentStorage.json starts with
+            # "// game" section markers).  Only whole-line comments occur here; strip them for the
+            # temporary rewrite and restore the exact original bytes on stop.
+            text = re.sub(r'(?m)^\s*//[^\n]*$', '', text)
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                data = {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise BridgeError(f'cannot parse VCMI persistent storage: {exc}') from exc
+        data['battleModeSettings'] = self.battle_only
+        payload = json.dumps(data, ensure_ascii=False, indent=4).encode('utf-8')
+        try:
+            path.write_bytes(payload)
+        except OSError as exc:
+            raise BridgeError(f'cannot write VCMI persistent storage: {exc}') from exc
+        self._battle_backup = (path, raw)
+        try:
+            self._battle_backup_file.write_bytes(raw)
+        except OSError as exc:
+            self._print(f'[agent] WARNING: cannot persist battle settings backup: {exc}')
+        atexit.register(self._restore_battle_settings)
+        self._print(f'[agent] patched battle-only settings {path}')
+
+    def _restore_battle_settings(self) -> None:
+        path, raw = VCMI_PERSISTENT, None
+        if self._battle_backup is not None:
+            path, raw = self._battle_backup
+            self._battle_backup = None
+        elif self._battle_backup_file.exists():
+            try:
+                raw = self._battle_backup_file.read_bytes()
+            except OSError:
+                raw = None
+        if raw is None:
+            return
+        try:
+            path.write_bytes(raw)
+            try:
+                self._battle_backup_file.unlink()
+            except OSError:
+                pass
+            self._print(f'[agent] restored VCMI persistent storage {path}')
+        except OSError as exc:                      # pragma: no cover - best effort
+            self._print(f'[agent] WARNING: cannot restore VCMI persistent storage: {exc}')
+
     def _place_and_mute(self) -> None:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
@@ -871,6 +953,7 @@ class VcmiAgent:
             result['detail'] = 'no session file'
             self._stop_audio_relay()
             self._restore_video_settings()
+            self._restore_battle_settings()
             return result
         result['owned_pid'] = sess.client_pid
         if sess.alive():
@@ -893,6 +976,7 @@ class VcmiAgent:
         self._stop_watch.set()
         self._stop_audio_relay()
         self._restore_video_settings()
+        self._restore_battle_settings()
         self.proc = None
         return result
 
@@ -916,6 +1000,26 @@ class VcmiAgent:
             last_err = err
             time.sleep(0.08)
         raise StaleStateError(last_err)
+
+    def raw_state(self, timeout: float = 2.0) -> dict | None:
+        """Read state.json without rejecting an ended game.
+
+        ``state()`` deliberately raises when ``in_game`` is false.  After a battle the bridge
+        still publishes the last battle result in the same file (and the client keeps running
+        until the battle-only session shuts down), so the outcome would otherwise be invisible
+        to the MCP.  This accessor returns the parsed object as-is and never invents fields.
+        """
+        path = self.dir / 'state.json'
+        deadline = time.time() + max(0.0, timeout)
+        last: dict | None = None
+        while time.time() <= deadline:
+            try:
+                last = json.loads(path.read_text(encoding='utf-8'))
+            except (OSError, json.JSONDecodeError):
+                time.sleep(0.08)
+                continue
+            return last
+        return last
 
     def _epoch_started_at(self) -> float | None:
         """Wall-clock time of the current engine start (None when no epoch file exists)."""

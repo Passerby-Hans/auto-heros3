@@ -19,6 +19,18 @@ ACTION_SPECS = {
     # window is left OPEN so a demo can show the equipment/paper-doll; close it with close_window
     # (the bridge accepts CHeroWindow in its close_window_safe list).
     'open_hero': ('open_hero', ('hero',)),
+    # T41: hero-to-hero exchange.  The server only accepts stack moves between two armies while
+    # its CGarrisonDialogQuery for that exact pair is active (heroes meeting on the map) or while
+    # both heroes visit the same town; the window is CExchangeWindow and closing it must also
+    # answer the query.  open_hero_exchange opens it for the same-town case; the map-meeting case
+    # opens automatically when one hero moves onto the other.
+    'open_hero_exchange': ('open_hero_exchange', ('hero1', 'hero2')),
+    # Spell-learning / town UI surface: open the real town and mage-guild windows, and buy the
+    # 500-gold spellbook.  The server's BuyArtifact handler also calls giveSpells(), so buying
+    # the book learns the guild's available spells in the same request.
+    'open_town': ('open_town', ('town',)),
+    'open_mage_guild': ('open_mage_guild', ('town',)),
+    'buy_spellbook': ('buy_spellbook', ('town', 'hero')),
     'transfer': ('transfer', ('src', 'src_index', 'src_slot', 'dst', 'dst_index', 'dst_slot')),
     'merge': ('merge', ('src', 'src_index', 'src_slot', 'dst', 'dst_index', 'dst_slot')),
     'swap_stacks': ('swap_stacks', ('owner', 'index', 'slot_a', 'slot_b')),

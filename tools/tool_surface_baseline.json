@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "note": "B0.1 guard: MCP tool surface the LLM client depends on. A refactor batch must keep the tool name set and every input schema identical; adding or changing a tool is an explicit interface change that requires updating this baseline deliberately. B0.7: explore_toward gained operation_id/time_budget_s and explore_cancel was added (operation contract); all other tools unchanged. 2026-11-09 deliberate reconciliation of already committed interfaces: game_resign (a43974c), game_pause/game_blocked (94d82da), recording_start audio_framed/audio_framed_live (71a5573). All other input schemas retained unchanged; exact tool/schema assertions remain enabled. 2026-11-09: recording_start adds audio_framed_transport for explicit diagnostics; session a3capture requires shared_memory and never falls back to file.",
+ "note": "B0.1 guard: MCP tool surface the LLM client depends on. A refactor batch must keep the tool name set and every input schema identical; adding or changing a tool is an explicit interface change that requires updating this baseline deliberately. B0.7: explore_toward gained operation_id/time_budget_s and explore_cancel was added (operation contract); all other tools unchanged. 2026-11-09 deliberate reconciliation of already committed interfaces: game_resign (a43974c), game_pause/game_blocked (94d82da), recording_start audio_framed/audio_framed_live (71a5573). All other input schemas retained unchanged; exact tool/schema assertions remain enabled. 2026-11-09: recording_start adds audio_framed_transport for explicit diagnostics; session a3capture requires shared_memory and never falls back to file. 2026-11-18 deliberate change: battle_round gained allow_move/allow_defend (auto fallback for unreachable targets / war machines) and rounds (multi-round play); session_start already carried display_index and battle_only for the virtual-display battle-only arena. 2026-11-18 deliberate change: battle_round gained allow_move/allow_defend (auto fallback for unreachable targets / war machines) and rounds (multi-round play); session_start already carried display_index and battle_only for the virtual-display battle-only arena.",
  "source": "tools/mcp_server_v2.py @ master 2f71e63 (2026-10-31, mcp SDK 2.3.0); additive interface sources a43974c / 94d82da / 71a5573, reconciled 2026-11-09",
  "tool_count": 37,
  "tools": [
@@ -69,6 +69,33 @@
       "default": false,
       "title": "Allow Retarget",
       "type": "boolean"
+     },
+     "allow_move": {
+      "default": true,
+      "title": "Allow Move",
+      "type": "boolean"
+     },
+     "allow_defend": {
+      "default": true,
+      "title": "Allow Defend",
+      "type": "boolean"
+     },
+     "rounds": {
+      "default": 1,
+      "title": "Rounds",
+      "type": "integer"
+     },
+     "thought": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Thought"
      }
     },
     "type": "object",
@@ -939,6 +966,19 @@
       ],
       "default": null,
       "title": "Display Index"
+     },
+     "battle_only": {
+      "anyOf": [
+       {
+        "additionalProperties": true,
+        "type": "object"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "default": null,
+      "title": "Battle Only"
      }
     },
     "type": "object",

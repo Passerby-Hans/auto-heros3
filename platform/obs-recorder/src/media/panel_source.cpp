@@ -494,7 +494,10 @@ void PanelThread(PanelData* p) {
         frame.full_range = true;
         frame.timestamp = os_gettime_ns();
         if (p->source) obs_source_output_video(p->source, &frame);
-        for (int i = 0; i < 20 && !p->stopping.load(std::memory_order_acquire); ++i)
+        // 2026-11-24: the panel used to refresh once per second, which made per-step MCP
+        // thoughts look frozen for a whole round.  4 x 50 ms = 200 ms keeps the panel live
+        // without turning the drawing thread into a busy loop.
+        for (int i = 0; i < 4 && !p->stopping.load(std::memory_order_acquire); ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }

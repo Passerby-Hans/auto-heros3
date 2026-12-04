@@ -8,6 +8,11 @@
 # Install / verify (never sync the live .venv while the MCP server is in use):
 #   uv sync --frozen --python .venv\Scripts\python.exe
 #   .venv\Scripts\python.exe -X utf8 tools\run_offline_suite.py
+#
+# 2026-12-03 dependency fix: `rapidocr-onnxruntime==1.4.4` declared Requires-Python <3.13 and
+# failed `uv pip check` on the project's Python 3.14 runtime. Replaced by `rapidocr==3.10.0`
+# (Requires-Python >=3.8,<4); agent/h3/vision.py was migrated to its RapidOCROutput API and the
+# OCR smoke reads "Heroes"/"123" on a synthetic image. uv.lock is the resolved full graph.
 [project]
 name = "auto-heros3"
 version = "0.0.0"
@@ -54,7 +59,7 @@ dependencies = [
     "python-multipart==0.0.32",
     "pywin32==312",
     "pyyaml==6.0.3",
-    "rapidocr-onnxruntime==1.4.4",
+    "rapidocr==3.10.0",
     "referencing==0.37.0",
     "rpds-py==2026.9.1",
     "shapely==2.2.0",

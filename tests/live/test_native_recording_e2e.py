@@ -17,6 +17,7 @@ import shutil
 import sys
 import time
 import traceback
+import uuid
 import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,27 @@ SERVER = ROOT / "tools/mcp_server_v2.py"
 GAME = ROOT / "vendor/vcmi-src/build/bin/VCMI_client.exe"
 SETTINGS = Path.home() / "Documents/My Games/vcmi/config/settings.json"
 SAVE_ROOT = Path.home() / "Documents/My Games/vcmi/Saves"
+# Live save resumes must be addressed as the documented `Saves/<subdir>/<name>` slot: the engine
+# resolves that slot against the real VCMI save tree.  An absolute *.vsgm1 path outside that tree
+# is accepted by session_start's resolver but the client never leaves the lobby (start timeout).
+#
+# Own-data safety: every process run gets a fresh random slot subdir, and cleanup only removes
+# files that THIS run copied.  Earlier versions deleted the fixed `agent_native_e2e` directory
+# even when no save was used, which could destroy an unrelated user save with that name.
+_BASE_SAVE_SUBDIR = "agent_native_e2e"
+_RUN_SAVE_SUBDIR: str | None = None
+_SAVE_SLOT_CREATED = False
+_SAVE_SLOT_FILES: list[Path] = []
+
+
+def save_subdir() -> str:
+    """Per-run isolated save slot subdir (plain name, never a fixed user-visible directory)."""
+    global _RUN_SAVE_SUBDIR
+    if _RUN_SAVE_SUBDIR is None:
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        _RUN_SAVE_SUBDIR = (f'{_BASE_SAVE_SUBDIR}_{os.getpid()}_{stamp}_'
+                            f'{uuid.uuid4().hex[:8]}')
+    return _RUN_SAVE_SUBDIR
 ARTIFACTS = {
     "recorder": ROOT / "platform/obs-recorder/build-media/bin/auto-heros3-recorder.exe",
     "outputs": ROOT / "platform/obs-recorder/bin/a3-obs-outputs.dll",
@@ -189,8 +211,8 @@ def isolated_env(out: Path, default_path: bool = False) -> dict[str, str]:
            if not key.startswith(("AUTO_HEROS3_", "A3_", "A3CAPTURE_", "SDL_AUDIO", "SDL_DISKAUDIO"))}
     env.update({"PYTHONIOENCODING": "utf8",
                 "AUTO_HEROS3_STATE_DIR": str(out / "state"),
-                "AUTO_HEROS3_SAVES_DIR": str(out / "saves"),
-                "AUTO_HEROS3_SAVE_SUBDIR": "native_e2e",
+                "AUTO_HEROS3_SAVES_DIR": str(SAVE_ROOT),
+                "AUTO_HEROS3_SAVE_SUBDIR": save_subdir(),
                 "AUTO_HEROS3_RECORDINGS_DIR": str(out / "recordings"),
                 "AUTO_HEROS3_MEMORY_ROOT": str(out / "player")})
     if not default_path:
@@ -473,26 +495,95 @@ class ControlMailbox:
         self.publish("recording")
 
 
+def save_slot_dir() -> Path:
+    return SAVE_ROOT / save_subdir()
+
+
+def _reset_save_slot_state() -> None:
+    """Test/helper reset: forget the current run's slot identity without deleting anything."""
+    global _RUN_SAVE_SUBDIR, _SAVE_SLOT_CREATED
+    _RUN_SAVE_SUBDIR = None
+    _SAVE_SLOT_CREATED = False
+    _SAVE_SLOT_FILES.clear()
+
+
+def _claim_save_slot() -> Path:
+    """Create this run's unique slot dir; never reuse or delete a pre-existing directory."""
+    global _RUN_SAVE_SUBDIR, _SAVE_SLOT_CREATED
+    slot = save_slot_dir()
+    if _SAVE_SLOT_CREATED:
+        return slot
+    if slot.exists():
+        # A directory we did not create is never touched; move to a sibling unique name.
+        _RUN_SAVE_SUBDIR = f'{save_subdir()}_{uuid.uuid4().hex[:8]}'
+        slot = save_slot_dir()
+    slot.mkdir(parents=True, exist_ok=False)
+    _SAVE_SLOT_CREATED = True
+    return slot
+
+
+def cleanup_save_slot() -> dict:
+    """Remove only files this run copied; never rmtree a user directory.
+
+    With no ``--save`` the slot is never created, so cleanup is a strict no-op (the earlier
+    implementation deleted the real ``Saves/agent_native_e2e`` directory even for a fresh map).
+    """
+    global _SAVE_SLOT_CREATED
+    slot = save_slot_dir()
+    result: dict = {'dir': str(slot), 'created_by_run': bool(_SAVE_SLOT_CREATED),
+                    'removed': [], 'skipped': []}
+    if not _SAVE_SLOT_CREATED:
+        result['skipped'].append('slot was not created by this run')
+        return result
+    for path in list(_SAVE_SLOT_FILES):
+        try:
+            path.unlink(missing_ok=True)
+            result['removed'].append(str(path))
+        except OSError as exc:
+            result['skipped'].append(f'{path}: {exc}')
+    try:
+        slot.rmdir()                       # succeeds only when no foreign file remains
+        result['dir_removed'] = True
+    except OSError as exc:
+        result['dir_removed'] = False
+        result['dir_kept'] = str(exc)
+    _SAVE_SLOT_FILES.clear()
+    _SAVE_SLOT_CREATED = False
+    return result
+
+
 def select_map(out: Path, requested_save: Path | None) -> tuple[str, dict]:
-    candidates = ([requested_save.resolve()] if requested_save else
-                  sorted(SAVE_ROOT.rglob("*d05*.vsgm1")) if SAVE_ROOT.exists() else [])
+    # Only an explicitly requested save is resumed.  Scanning the user's Documents Saves tree
+    # for some historical "*d05*" file made these tests depend on unrelated, possibly stale
+    # saves (an unreloadable one blocks every run).  Without --save the tests start a fresh map.
+    candidates = [requested_save.resolve()] if requested_save else []
     if not candidates:
-        return "Maps/Arrogance", {"map": "Maps/Arrogance", "reason": "no existing d05 save"}
+        return "Maps/Arrogance", {"map": "Maps/Arrogance", "reason": "fresh map"}
     source = candidates[0]
     if not source.is_file() or source.suffix.lower() != ".vsgm1":
         raise ValueError("--save must name an existing .vsgm1")
-    dest = out / "saves/native_e2e/d05.vsgm1"
-    dest.parent.mkdir(parents=True, exist_ok=True)
+    slot = _claim_save_slot()
+    dest = slot / "d05.vsgm1"
+    if dest.exists() and dest not in _SAVE_SLOT_FILES:
+        # Only files copied by this run may be overwritten.
+        raise RuntimeError(f'refusing to overwrite a pre-existing save slot file: {dest}')
     shutil.copy2(source, dest)
+    if dest not in _SAVE_SLOT_FILES:
+        _SAVE_SLOT_FILES.append(dest)
     companion = source.with_suffix(".vcgm1")
     companion_copy = None
     if companion.exists():
         companion_copy = dest.with_suffix(".vcgm1")
+        if companion_copy.exists() and companion_copy not in _SAVE_SLOT_FILES:
+            raise RuntimeError(f'refusing to overwrite a pre-existing save file: {companion_copy}')
         shutil.copy2(companion, companion_copy)
-    # session_start explicitly supports absolute .vsgm1 paths. No formal saves
-    # are overwritten and no save_game command is issued.
-    return str(dest), {"source": str(source), "copy": str(dest), "sha256": sha(source),
-                       "client_save_copy": str(companion_copy) if companion_copy else None}
+        if companion_copy not in _SAVE_SLOT_FILES:
+            _SAVE_SLOT_FILES.append(companion_copy)
+    # session_start resumes the documented slot; no formal saves are overwritten.
+    return f"Saves/{save_subdir()}/d05", {
+        "source": str(source), "copy": str(dest), "sha256": sha(source),
+        "slot": f"Saves/{save_subdir()}/d05",
+        "client_save_copy": str(companion_copy) if companion_copy else None}
 
 
 def tool_payload(result) -> dict:
@@ -518,9 +609,11 @@ async def run_session(args, out: Path, evidence: dict, baseline: dict) -> None:
     sys.path.insert(0, str(ROOT / "platform/audio-protocol/python"))
     from verify_tail_contract import check_run
 
-    env = isolated_env(out, args.default_path)
     mailbox = ControlMailbox(out) if args.control_requests else None
+    # select_map may pick an alternate slot subdir when its preferred name already exists;
+    # resolve the target BEFORE building the env so both see the same subdir.
     target, evidence["game_target"] = select_map(out, args.save)
+    env = isolated_env(out, args.default_path)
     write_json(out / "environment.json", {key: value for key, value in env.items()
                                          if key.startswith("AUTO_HEROS3_")})
     session_attempted = recording_attempted = stopped = False
@@ -927,6 +1020,7 @@ def main() -> int:
                 write_json(out / "endpoint-after.json", after)
                 pids = {evidence[key]["pid"] for key in ("owned_game", "owned_recorder") if key in evidence}
                 evidence["endpoint_after_comparison"] = endpoint_comparison(baseline, after, pids)
+            evidence["save_slot_cleanup"] = cleanup_save_slot()
         except BaseException as exc:
             evidence["finalization_error"] = f"{type(exc).__name__}: {exc}"
         evidence.update(final_verdict(evidence))

@@ -301,7 +301,10 @@ def main() -> int:
               str({key: p2_meta.get(key) for key in ('day', 'sha256', 'actions_count')}))
 
         # 3) seg1 recording with a real (small) action; keep it long enough for health samples.
-        rec1 = M.recording_start(fps=15, height=768)
+        # This legacy suite asserts the T8/T9 sidecars (segment/health/identity/segment.json/
+        # video.mp4); the native default returns a different shape and is covered by the
+        # native_* live suites, so exercise the documented legacy fallback (session audio=disk).
+        rec1 = M.recording_start(backend='legacy')
         check('N1L-3 seg1 recording started', rec1.get('ok') is True, str(rec1.get('error')))
         time.sleep(1.2)                     # >= 2 T8 health samples (0.5 s interval)
         old_request_id = 'n1-live-old-request'
@@ -394,7 +397,7 @@ def main() -> int:
               f"day={load.get('day')} p1_day={p1_meta.get('day')}")
 
         # 6) seg2 recording after the restore: identity must differ from seg1.
-        rec2 = M.recording_start(fps=15, height=768)
+        rec2 = M.recording_start(backend='legacy')
         check('N1L-6 seg2 recording started', rec2.get('ok') is True, str(rec2.get('error')))
         time.sleep(1.2)                     # >= 2 T8 health samples
         M.game_act('end_turn', {}, thought='N1 live: post-restore segment identity check')

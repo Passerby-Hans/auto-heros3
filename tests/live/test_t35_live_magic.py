@@ -134,6 +134,18 @@ def wait_ready(timeout: float = 120.0) -> dict:
     return st
 
 
+def wait_for_adventure_turn(timeout: float = 60.0) -> dict:
+    """Adventure-map actions are only legal during the human player's turn (making_turn)."""
+    deadline = time.time() + timeout
+    st: dict = {}
+    while time.time() < deadline:
+        st = state_now()
+        if st.get('in_game') and st.get('making_turn'):
+            return st
+        time.sleep(0.5)
+    return st
+
+
 def wait_for(predicate, timeout: float = 20.0, interval: float = 0.5) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -183,18 +195,46 @@ def advance_round(rounds: int = 1, deadline: float = 45.0) -> dict:
 
     VCMI allows one hero spell per combat turn; the second smoke cast needs a new round, and
     the enemy stack must survive, so our stacks only wait/defend during the transition.
+
+    Each (round, stack) gets one wait attempt and, only if the observable state did not move
+    after a short poll, one defend attempt.  Re-sending the same order to a stack whose command
+    was swallowed by an animation/race only produced dozens of "submitted" replies while the
+    round never advanced (review reproduction: 4x defend on stack 1, round 1->1).
     """
+    ADVANCE_TRACE.clear()
     st = state_now()
     start_round = int((st.get('battle') or {}).get('round') or 0)
     target = start_round + max(1, rounds)
     end = time.time() + deadline
-    waited: set = set()
+    tried: set[tuple[int, int, str]] = set()
+
+    def _row(battle: dict, stack_id):
+        for stack in battle.get('stacks') or []:
+            if isinstance(stack, dict) and stack.get('id') == stack_id:
+                return stack
+        return None
+
+    def _poll_change(active, round_before, seconds: float = 2.5) -> bool:
+        poll_end = min(end, time.time() + seconds)
+        while time.time() < poll_end:
+            st_now = state_now()
+            battle_now = st_now.get('battle') or {}
+            if not battle_now.get('active'):
+                return True
+            if int(battle_now.get('round') or 0) > int(round_before or 0):
+                return True
+            if battle_now.get('active_stack') != active:
+                return True
+            time.sleep(0.3)
+        return False
+
     while time.time() < end:
         st = state_now()
         battle = st.get('battle') or {}
         if not battle.get('active'):
             return st
-        if int(battle.get('round') or 0) >= target:
+        round_now = int(battle.get('round') or 0)
+        if round_now >= target:
             return st
         if battle.get('active_stack') == -1:
             M.battle_start()
@@ -203,20 +243,54 @@ def advance_round(rounds: int = 1, deadline: float = 45.0) -> dict:
         stacks = [s for s in battle.get('stacks') or [] if isinstance(s, dict)]
         mine = battle.get('my_side')
         active = battle.get('active_stack')
-        active_row = next((s for s in stacks if s.get('id') == active), None)
+        active_row = _row(battle, active)
         if active_row is not None and active_row.get('side') == mine:
-            if active not in waited:
+            key_wait = (round_now, active, 'wait')
+            key_defend = (round_now, active, 'defend')
+            if key_wait not in tried:
                 res = M.game_act('battle_wait', {},
                                  thought='T35 live: wait for the next combat round (spell limit)')
+                ADVANCE_TRACE.append((active, 'wait', round_now, res.get('status'),
+                                      str(res.get('error'))[:80],
+                                      active_row.get('creature'), active_row.get('count'),
+                                      active_row.get('hex')))
+                tried.add(key_wait)
                 if res.get('status') in ('completed', 'submitted'):
-                    waited.add(active)
-                    continue
-            M.game_act('battle_defend', {},
-                       thought='T35 live: defend to reach the next combat round (spell limit)')
-            time.sleep(0.4)
+                    if _poll_change(active, round_now):
+                        continue
+                # Wait did not move the state; defend this same stack once, then stop spamming.
+                res = M.game_act('battle_defend', {},
+                                 thought='T35 live: defend to reach the next combat round '
+                                         '(spell limit)')
+                ADVANCE_TRACE.append((active, 'defend', round_now, res.get('status'),
+                                      str(res.get('error'))[:80],
+                                      active_row.get('creature'), active_row.get('count'),
+                                      active_row.get('hex')))
+                tried.add(key_defend)
+                _poll_change(active, round_now)
+                continue
+            if key_defend not in tried:
+                res = M.game_act('battle_defend', {},
+                                 thought='T35 live: defend to reach the next combat round '
+                                         '(spell limit)')
+                ADVANCE_TRACE.append((active, 'defend', round_now, res.get('status'),
+                                      str(res.get('error'))[:80],
+                                      active_row.get('creature'), active_row.get('count'),
+                                      active_row.get('hex')))
+                tried.add(key_defend)
+                _poll_change(active, round_now)
+                continue
+            # Both orders for this (round, stack) were already tried and the state did not
+            # move; this is an engine/animation condition the test cannot force.  Wait out the
+            # deadline without repeatedly submitting the same no-op order.
+            time.sleep(0.6)
         else:
             time.sleep(0.5)
     return state_now()
+
+
+ADVANCE_TRACE: list = []
+ADVANCE_QUERY_TRACE: list = []
 
 
 def visible_creatures(st: dict, hero: dict) -> list:
@@ -264,18 +338,20 @@ def wait_for_my_turn(deadline: float = 30.0) -> dict:
     return state_now()
 
 
-def finish_battle(deadline: float = 75.0) -> None:
+def finish_battle(deadline: float = 75.0) -> list[dict]:
     """Cast phase is over: let the battle finish.
 
     War-machine stacks (first-aid tent) cannot attack; they wait/defend instead, otherwise a
     battle would never advance past their turn.
     """
+    deliveries = []
+    FINISH_TRACE.clear()
     end = time.time() + deadline
     while time.time() < end:
         st = state_now()
         battle = st.get('battle') or {}
         if not battle.get('active'):
-            return
+            return deliveries
         if battle.get('active_stack') == -1:
             M.battle_start()
             time.sleep(0.8)
@@ -286,45 +362,76 @@ def finish_battle(deadline: float = 75.0) -> None:
         active_row = next((s for s in stacks
                            if s.get('id') == battle.get('active_stack')), None)
         if active_row is None or not enemies:
+            FINISH_TRACE.append(('waitstate', battle.get('active_stack'), len(enemies)))
             time.sleep(0.5)
             continue
         if active_row.get('side') != mine:
             time.sleep(0.4)          # enemy turn: the AI acts on its own
             continue
         actions = M.battle_actions()
-        usable = [t for t in (actions.get('targets') or [])
-                  if isinstance(t, dict) and (t.get('can_melee') or t.get('can_shoot'))]
-        if not usable:
-            # non-attacking stack (war machine): consume its turn with wait/defend
+        targets = [t for t in (actions.get('targets') or []) if isinstance(t, dict)]
+        usable = [t for t in targets
+                  if t.get('can_melee') or t.get('can_shoot')]
+        if usable:
+            target_id = usable[0].get('id')
+        else:
+            # Out-of-range stack: battle_round walks toward the target instead of stalling.
+            movable = [t for t in targets if t.get('walk') or t.get('attack_from')]
+            target_id = movable[0].get('id') if movable else None
+        if target_id is None:
+            # no enemy target at all (e.g. war machine): consume the turn with wait/defend
             res = M.game_act('battle_wait', {},
                              thought='T35 live: war machine cannot attack - wait')
+            FINISH_TRACE.append(('no-target', battle.get('active_stack'),
+                                 res.get('status'), str(res.get('error'))[:60]))
             if res.get('status') not in ('completed', 'submitted'):
                 M.game_act('battle_defend', {},
                            thought='T35 live: war machine cannot attack - defend')
             time.sleep(0.4)
             continue
-        target_id = usable[0].get('id')
-        M.battle_round(target=target_id, allow_retarget=True, allow_auto_enter=True,
-                       allow_auto_answer=True)
+        try:
+            res = M.battle_round(target=target_id, allow_retarget=True, allow_auto_enter=True,
+                                 allow_auto_answer=True)
+            if res.get('battle_result') or res.get('outcome'):
+                deliveries.append(res)
+            FINISH_TRACE.append(('round', battle.get('active_stack'), len(usable),
+                                 res.get('status'), str(res.get('error'))[:60],
+                                 (res.get('battle') or {}).get('active')
+                                 if isinstance(res.get('battle'), dict) else None))
+        except Exception as exc:  # noqa: BLE001 - live test diagnostics
+            FINISH_TRACE.append(('exception', type(exc).__name__, str(exc)[:80]))
         time.sleep(0.5)
+    return deliveries
+
+
+FINISH_TRACE: list = []
 
 
 def main() -> int:
     started = False
     health: dict = {}
     try:
+        # VCMI hero data gives starting spellbooks only to caster classes; half of the Castle
+        # roster are knights (spellbook=false, can never cast). Every Tower hero is a caster, so
+        # keep starting_hero random for the W0 semantic-equivalence gate but remove the class
+        # lottery from the magic assertions.
         start = M.session_start('Maps/Key to Victory', difficulty='easy', player_color='red',
-                                starting_town='castle', starting_hero='random',
+                                starting_town='tower', starting_hero='random',
                                 starting_bonus='random')
         started = bool(start.get('ok'))
         check('T35L-1 explicit config start', started and (start.get('config') or {}).get('config_match') is True,
               str(start.get('error') or (start.get('config') or {}).get('config_match')))
-        M.lease_acquire()
+        lease = M.lease_acquire()
+        check('T35L-1e lease acquired for this state dir', lease.get('ok') is True,
+              str(lease.get('error')))
         st = wait_ready()
+        st = wait_for_adventure_turn()
         day = (st.get('date') or {}).get('day')
         hero = hero_of(st)
         check('T35L-1b in_game with a day and one hero',
               bool(day) and bool(hero), f'day={day} heroes={len(st.get("heroes") or [])}')
+        check('T35L-1d the human adventure turn is ready',
+              bool(st.get('making_turn')), f"making_turn={st.get('making_turn')}")
         pinned = json.loads((ROOT / 'tools' / 'bridge_contract.json')
                             .read_text(encoding='utf-8'))['client']
         status = M.game_status()
@@ -376,7 +483,7 @@ def main() -> int:
             check('T35L-4 adventure cast accepted (status completed/submitted)',
                   ok and ad.get('status') != 'unknown',
                   f"spell={adventure_spell.get('name')} status={ad.get('status')} "
-                  f"evidence={str(ad.get('evidence'))[:160]}")
+                  f"err={ad.get('error')} evidence={str(ad.get('evidence'))[:160]}")
             check('T35L-4b adventure cast consumed mana',
                   int(hero.get('mana') or 0) < ad_mana_before,
                   f'mana {ad_mana_before}->{hero.get("mana")} '
@@ -401,48 +508,74 @@ def main() -> int:
               bool(creatures), f'visible={len(creatures)}')
         battle_started = False
         recent_queries = 0
+        ADVANCE_QUERY_TRACE.clear()
         if creatures:
             creatures.sort(key=lambda item: (hover_rank(item[1]), item[0]))
-            target_obj = creatures[0][1]
-            target_pos = list(target_obj.get('visitable') or target_obj.get('pos') or [0, 0, 0])
-            move = M.move_near(0, target_pos[0], target_pos[1], target_pos[2], radius=1)
-            # wait for either a battle, an attack query, or a failed move
-            deadline = time.time() + 25.0
-            while time.time() < deadline:
+            move: dict = {}
+            query = None
+            # A visible neutral can be a guard (attack prompt) or a joinable stack; answering
+            # one way can remove it without starting a battle.  Try the nearest few candidates
+            # instead of failing the whole live suite on a single join/no-op prompt.
+            for creature_id, target_obj in creatures[:4]:
+                target_pos = list(target_obj.get('visitable') or target_obj.get('pos')
+                                  or [0, 0, 0])
+                move = M.move_near(0, target_pos[0], target_pos[1], target_pos[2], radius=1)
+                # wait for either a battle, an attack query, or a failed move
+                deadline = time.time() + 25.0
+                while time.time() < deadline:
+                    st = state_now()
+                    battle = st.get('battle') or {}
+                    query = st.get('query')
+                    if battle.get('active') or query:
+                        break
+                    if move.get('status') in ('rejected',) and 'no_path' in str(
+                            move.get('evidence')):
+                        break
+                    time.sleep(0.6)
+                # The guard/join prompt wording and yes/no ordering can differ between objects;
+                # try both answers, and re-issue the move if the prompt closed without a battle.
+                for attempt in range(8):
+                    battle = (state_now().get('battle') or {})
+                    if battle.get('active'):
+                        break
+                    query = state_now().get('query')
+                    if query:
+                        value = 1 if attempt % 2 == 0 else 0
+                        ADVANCE_QUERY_TRACE.append((creature_id, 'prompt',
+                                                    str(query)[:180]))
+                        res = M.game_act('answer', {'value': value},
+                                         thought='T35 live: answer the guard/join prompt to fight')
+                        recent_queries += 1
+                        ADVANCE_QUERY_TRACE.append((creature_id, value, res.get('status'),
+                                                    str(res.get('error'))[:80]))
+                        time.sleep(1.0)
+                        continue
+                    if attempt in (1, 3):
+                        move = M.move_near(0, target_pos[0], target_pos[1], target_pos[2],
+                                           radius=1)
+                        time.sleep(1.0)
+                        continue
+                    time.sleep(0.8)
                 st = state_now()
-                battle = st.get('battle') or {}
                 query = st.get('query')
-                if battle.get('active') or (query and query.get('type') in ('yes_no',
-                                                                           'select')):
-                    break
-                if query:
-                    break
-                if move.get('status') in ('rejected',) and 'no_path' in str(move.get('evidence')):
-                    break
-                time.sleep(0.6)
-            st = state_now()
-            query = st.get('query')
-            if query:
-                # neutral-guard "attack?" / creature-join prompt: answer 1 (fight)
-                recent_queries += 1
-                M.game_act('answer', {'value': 1},
-                           thought='T35 live: answer the guard/join prompt to fight')
-                time.sleep(1.0)
-            st = state_now()
-            battle = st.get('battle') or {}
-            if battle.get('active'):
-                if battle.get('active_stack') == -1:
-                    M.battle_start()
-                    time.sleep(1.0)
-                st = state_now()
                 battle = st.get('battle') or {}
-                battle_started = bool(battle.get('active'))
+                if battle.get('active'):
+                    if battle.get('active_stack') == -1:
+                        M.battle_start()
+                        time.sleep(1.0)
+                    st = state_now()
+                    battle = st.get('battle') or {}
+                    battle_started = bool(battle.get('active'))
+                if battle_started:
+                    break
             check('T35L-5b reached a battle (move/guard answered)',
                   battle_started, f'move={move.get("status")} query={recent_queries} '
+                                  f'trace={ADVANCE_QUERY_TRACE[-6:]} '
                                   f'battle={(st.get("battle") or {}).get("active")}')
             if not battle_started:
                 check('T35L-5c battle magic', False,
-                      f'could not reach a battle this turn: {str(move.get("evidence"))[:200]}')
+                      f'could not reach a battle this turn: {str(move.get("evidence"))[:200]} '
+                      f'query={query}')
 
         if battle_started:
             actions = M.battle_actions()
@@ -513,7 +646,7 @@ def main() -> int:
                       int(battle_round2.get('round') or 0) > round_before
                       or not battle_round2.get('active'),
                       f'round {round_before}->{battle_round2.get("round")} '
-                      f'active={battle_round2.get("active")}')
+                      f'active={battle_round2.get("active")} trace={ADVANCE_TRACE[-4:]}')
                 st_turn = wait_for_my_turn(deadline=30.0)
                 battle_turn = st_turn.get('battle') or {}
                 check('T35L-8a2 our combat turn is active for the second cast',
@@ -552,17 +685,43 @@ def main() -> int:
             else:
                 check('T35L-9 battle ended after casting (effect observable via battle end)',
                       damage_ok or benefit_ok, 'battle already over')
-            finish_battle()
+            # Battle length depends on the randomly rolled opposing stack; 75 s was enough for
+            # Castle armies but Tower's weaker starting army needs a longer bound.  The isolated
+            # live run has no other purpose, so allow up to 150 s for the same assertions.
+            deliveries = finish_battle(deadline=150.0)
             went_down = wait_for(lambda: not ((state_now().get('battle') or {}).get('active')),
                                  timeout=25.0)
             st = state_now()
             check('T35L-10 battle resolves and the game continues',
                   went_down and st.get('in_game') is not False,
                   f'in_game={st.get("in_game")} battle={(st.get("battle") or {}).get("active")} '
-                  f'status={st.get("status")}')
+                  f'status={st.get("status")} trace={FINISH_TRACE[-5:]}')
+            if went_down and st.get('in_game') is True and not (st.get('battle') or {}).get('active'):
+                time.sleep(12)
+                expected = state_now().get('battle_result') or {}
+                during_battle = len(deliveries)
+                first = M.battle_round()
+                if first.get('outcome') or first.get('battle_result'):
+                    deliveries.append(first)
+                second = M.battle_round()
+                check('T35L-10b adventure battle delivers its exact settlement once',
+                      expected.get('valid') is True and len(deliveries) == 1
+                      and deliveries[0].get('battle_result') == expected
+                      and deliveries[0].get('outcome') == expected.get('outcome'),
+                      f'during_battle={during_battle} delayed={first.get("outcome")} '
+                      f'disk={expected} delivered={[d.get("battle_result") for d in deliveries]}')
+                check('T35L-10c the next poll returns no duplicate settlement or orders',
+                      second.get('status') == 'idle' and not second.get('outcome')
+                      and not second.get('battle_result') and not first.get('orders')
+                      and not second.get('orders'), str(second)[:220])
+            else:
+                check('T35L-10b need a readable post-battle adventure snapshot', False, str(st)[:180])
 
         # ---- 6) recording identity ------------------------------------------------------------
-        rec = M.recording_start(fps=15, height=768)
+        # This legacy suite asserts the T8/T9 sidecars (segment/health/identity). The native
+        # default returns a different result shape and is covered by the native_* live suites;
+        # here we deliberately exercise the documented legacy fallback (session audio=disk).
+        rec = M.recording_start(backend='legacy')
         check('T35L-11 recording started', rec.get('ok') is True, str(rec.get('error')))
         time.sleep(1.4)
         rec_stop = M.recording_stop()

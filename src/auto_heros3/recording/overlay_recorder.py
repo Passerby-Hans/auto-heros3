@@ -10,8 +10,7 @@ Design notes
   nothing to clean up after the encode.  Legacy frame dirs from older runs are removed too.
 * Canvas geometry is configurable: --height 768 -> 1366x768 (game 1024x768 + 342px panel),
   --height 1080 -> 1920x1080 (game 1440x1080 + 480px panel).  1080p upscales the 4:3 game
-  frame with BICUBIC (Lanczos measured 14.7 ms vs 10.7 ms per 1024x768->1440x1080 frame and is
-  visually equivalent at 1.4x); the panel is rendered at native resolution.
+  frame with cubic interpolation; the panel is rendered at native resolution.
 * Target frame rate defaults to 60.  If capture/compose occasionally misses a slot, the same
   frame is duplicated to keep wall-clock duration exact (and meta.json reports the shortfall).
 
@@ -30,11 +29,13 @@ oldest lines are trimmed first when a section overflows, so the newest reasoning
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import ctypes.wintypes as wt
 import datetime
 from dataclasses import asdict
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -705,7 +706,74 @@ def _window_on_screen(hwnd: int) -> bool:
         return False
 
 
+class _PrefetchedGdi:
+    """Overlap one slow PrintWindow with composition/encoding. All GDI objects stay on one thread."""
+
+    def __init__(self, capture, fps):
+        self.capture = capture
+        self.interval = 1.0 / fps
+        self.worker = None
+        self.hwnd = None
+        self.pending = None
+        self.delivered = self.prefetched = self.stale = self.discarded_at_close = 0
+        self.max_age_ms = 0.0
+
+    def _read(self, hwnd):
+        start = time.perf_counter()
+        image = self.capture.grab(hwnd)
+        end = time.perf_counter()
+        return image, end - start, end
+
+    def grab(self, hwnd):
+        if self.hwnd != hwnd:
+            self.close()
+            self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix='legacy-gdi')
+            self.hwnd = hwnd
+        future, self.pending = self.pending, None
+        if future is not None:
+            image, duration, ready = future.result()
+            if time.perf_counter() - ready > self.interval:
+                self.stale += 1
+                future = None
+            else:
+                self.prefetched += 1
+        if future is None:
+            image, duration, ready = self.worker.submit(self._read, hwnd).result()
+        self.delivered += 1
+        self.max_age_ms = max(self.max_age_ms, (time.perf_counter() - ready) * 1000)
+        # At low target rates speculative captures would age during the recorder's CFR sleep.
+        if duration >= self.interval:
+            self.pending = self.worker.submit(self._read, hwnd)
+        return image
+
+    def close(self):
+        if self.worker is None:
+            return
+        try:
+            if self.pending is not None and not self.pending.cancel():
+                try:
+                    self.pending.result()
+                    self.discarded_at_close += 1
+                except Exception:
+                    # GdiCapture recorded the error and released the surface on its owning thread.
+                    pass
+            self.worker.submit(self.capture.close).result()
+        finally:
+            self.worker.shutdown(wait=True)
+            self.worker = self.hwnd = self.pending = None
+
+    def report(self):
+        stats = self.capture.report()
+        stats['prefetch'] = {'delivered': self.delivered, 'prefetched_used': self.prefetched,
+                             'discarded_stale': self.stale, 'discarded_at_close': self.discarded_at_close,
+                             'max_delivery_age_ms': round(self.max_age_ms, 3)}
+        return stats
+
+
 def main() -> int:
+    import cv2
+    import numpy as np
+
     ap = argparse.ArgumentParser()
     ap.add_argument('--dir', required=True, help='bridge state dir (state.json / overlay.jsonl)')
     ap.add_argument('--out', required=True, help='output directory for the video')
@@ -714,6 +782,10 @@ def main() -> int:
     ap.add_argument('--capture', choices=('auto', 'wgc', 'gdi'), default='auto',
                     help='game frame source: auto prefers WGC (Windows Graphics Capture) '
                          'and falls back to PrintWindow; gdi forces the legacy path')
+    ap.add_argument('--gdi-bitmap', choices=('compatible', 'dib'),
+                    default=os.environ.get('AUTO_HEROS3_LEGACY_GDI_BITMAP', 'compatible'),
+                    help='compatible bitmap (default), or reusable DIB with one-frame prefetch '
+                         'when capture exceeds the frame interval')
     ap.add_argument('--audio', choices=('auto', 'off', 'required'), default='auto',
                     help='game audio: auto/required capture; off disables it')
     ap.add_argument('--audio-source', choices=('disk', 'loopback'), default='disk',
@@ -736,6 +808,9 @@ def main() -> int:
     ap.add_argument('--health-min-black', type=float, default=HEALTH_MIN_BLACK_SECONDS,
                     help='minimum consecutive black seconds counted in black_intervals')
     args = ap.parse_args()
+    gdi = vcmi_shot.GdiCapture(args.gdi_bitmap)
+    if args.gdi_bitmap == 'dib':
+        gdi = _PrefetchedGdi(gdi, args.fps)
 
     state_dir = Path(args.dir)
     out = Path(args.out)
@@ -801,14 +876,29 @@ def main() -> int:
     encoder = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                stderr=encoder_log)
     panel = Panel(panel_w, height, state_dir)
-    canvas = Image.new('RGB', (total_w, height), BG)
+    # The encoder consumes packed RGB. Resize directly into its game region and keep the
+    # panel in place between updates. A synchronous write finishes before we reuse the buffer.
+    canvas = np.empty((height, total_w, 3), dtype=np.uint8)
+    game_region = canvas[:, :game_w]
+    data = memoryview(canvas).cast('B')
     panel_image = panel.render(0.0, 0)
-    canvas.paste(panel_image, (game_w, 0))
+    canvas[:, game_w:] = np.asarray(panel_image)
 
     health = HealthRecorder(out, interval=args.health_interval,
                             black_threshold=args.health_black_threshold,
                             min_black_seconds=args.health_min_black)
     started = time.time()
+    capture_started = time.perf_counter()
+    stage_timing = {name: {'calls': 0, 'total_ms': 0.0, 'max_ms': 0.0}
+                    for name in ('capture', 'panel', 'compose', 'write', 'padding_write')}
+
+    def finish_stage(name: str, since: float) -> None:
+        ms = (time.perf_counter() - since) * 1000
+        row = stage_timing[name]
+        row['calls'] += 1
+        row['total_ms'] += ms
+        row['max_ms'] = max(row['max_ms'], ms)
+
     frames = 0
     duplicated = 0
     hwnd = None
@@ -875,6 +965,7 @@ def main() -> int:
                         candidate = WgcFrameSource(hwnd, (cw, ch))
                         candidate.start()
                         wgc = candidate
+                        gdi.close()
                         capture_backend = 'wgc'
                         health.add_note(f'WGC capture active ({cw}x{ch} client)')
                     except Exception as exc:  # noqa: BLE001
@@ -883,6 +974,7 @@ def main() -> int:
                             raise
                         capture_backend = 'gdi'
                         health.add_note(f'WGC unavailable, falling back to GDI: {wgc_error}')
+            grab_start = time.perf_counter()
             if wgc is not None:
                 item = wgc.latest()
                 if item is not None and item.serial != last_serial:
@@ -904,20 +996,23 @@ def main() -> int:
                     continue
             else:
                 try:
-                    game = vcmi_shot.grab(hwnd)
+                    game = gdi.grab(hwnd)
                     last_game = game
                 except Exception:
+                    gdi.close()
                     hwnd = None
                     health.sample_lost(time.time() - started, 'grab_error')
                     time.sleep(0.2)
                     continue
 
+            finish_stage('capture', grab_start)
             now = time.time()
             if now - panel_age > 0.25:
+                panel_start = time.perf_counter()
                 panel_image = panel.render(now - started, frames)
                 panel_age = now
-                canvas = Image.new('RGB', (total_w, height), BG)
-                canvas.paste(panel_image, (game_w, 0))
+                canvas[:, game_w:] = np.asarray(panel_image)
+                finish_stage('panel', panel_start)
             # health: first-frame window/game-area check, then game/panel luma on a fixed cadence
             if first_frame:
                 if game.size != (game_w, height):
@@ -929,30 +1024,39 @@ def main() -> int:
                 first_frame = False
             health.sample_frame(now - started, game, panel_image, hwnd,
                                 (0, 0, game_w, height))
-            game_scaled = game.resize((game_w, height), Image.BICUBIC) \
-                if game.size != (game_w, height) else game
-            canvas.paste(game_scaled, (0, 0))
-            data = canvas.tobytes()
+            compose_start = time.perf_counter()
+            rgb = np.asarray(game)
+            if game.size == (game_w, height):
+                game_region[:] = rgb
+            else:
+                cv2.resize(rgb, (game_w, height), dst=game_region, interpolation=cv2.INTER_CUBIC)
+            finish_stage('compose', compose_start)
+            write_start = time.perf_counter()
             try:
                 encoder.stdin.write(data)
             except (BrokenPipeError, ValueError):
                 break
+            finish_stage('write', write_start)
             frames += 1
-            target = started + frames / args.fps
-            now = time.time()
+            target = capture_started + frames / args.fps
+            now = time.perf_counter()
             if now < target:
                 time.sleep(target - now)
             else:
                 behind = (now - target) * args.fps
                 missed += 1
                 for _ in range(min(4, int(behind))):
+                    write_start = time.perf_counter()
                     try:
                         encoder.stdin.write(data)
                     except (BrokenPipeError, ValueError):
                         break
+                    finish_stage('padding_write', write_start)
                     frames += 1
                     duplicated += 1
     finally:
+        capture_elapsed = time.perf_counter() - capture_started
+        gdi.close()
         # Health evidence is emitted first: it must survive even if the encoder shutdown raises.
         if audio is not None:
             try:
@@ -1107,6 +1211,12 @@ def main() -> int:
                 'size_limit_exceeded': bool(size_limit_exceeded),
                 'frames': frames, 'fps_target': args.fps,
                 'fps_actual': round(frames / elapsed, 2) if elapsed else 0,
+                'capture_frames': frames - duplicated,
+                'capture_loop_seconds': round(capture_elapsed, 4),
+                'capture_fps': round((frames - duplicated) / capture_elapsed, 2) if capture_elapsed else 0,
+                'stage_timing': {name: {key: round(value, 3) for key, value in row.items()}
+                                 for name, row in stage_timing.items()},
+                'gdi_timing': gdi.report(),
                 'height': height, 'canvas': f'{total_w}x{height}', 'crf': args.crf,
                 'missed_slots': missed, 'duplicated_frames': duplicated,
                 'source_duplicates': source_duplicates,

@@ -17,8 +17,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -235,6 +238,99 @@ def test_luma_performance() -> None:
     check('luma_amortised_under_0_1ms', amortised_ms < 0.1, f'{amortised_ms:.4f} ms/frame')
 
 
+def test_gdi_bitmaps() -> None:
+    """Paint a known pattern onto actual memory DCs without accessing a game or screen pixels."""
+    import win32gui
+
+    shot = R.vcmi_shot
+    size = [9, 8]
+    client = [6, 5, 2, 3]
+    partial = False
+
+    def window_rect(hwnd, rect):
+        rect._obj.right, rect._obj.bottom = size
+        return 1
+
+    def paint(hwnd, dc, flags):
+        for y in range(1 if partial else size[1]):
+            for x in range(size[0]):
+                win32gui.SetPixelV(dc, x, y, 17 + x | (24 + y) << 8 | (92 + x + y) << 16)
+        return 1
+
+    baseline = shot.GdiCapture('compatible')
+    dib = shot.GdiCapture('dib')
+    try:
+        with patch.object(shot.user32, 'GetWindowRect', window_rect), \
+                patch.object(shot, 'client_geometry', lambda _: client), \
+                patch.object(shot.user32, 'PrintWindow', paint):
+            old = baseline.grab(0)
+            frame = dib.grab(0)
+            check('gdi_dib_rgb_stride_and_crop', old.tobytes() == frame.tobytes()
+                  and frame.size == (6, 5) and frame.getpixel((0, 0)) == (19, 27, 97)
+                  and frame.getpixel((5, 4)) == (24, 31, 106))
+            partial = True
+            cleared = dib.grab(0)
+            check('gdi_dib_reuse_owns_rgb_and_clears_old_pixels', dib.allocations == 1
+                  and cleared.getbbox() is None and frame.tobytes() == old.tobytes())
+            partial = False
+            size[:] = [10, 9]
+            client[:] = [6, 5, -1, 2]
+            resized = dib.grab(0)
+            check('gdi_resize_and_padded_crop', dib.allocations == 2
+                  and resized.tobytes() == baseline.grab(0).tobytes()
+                  and resized.getpixel((0, 0)) == (0, 0, 0))
+            with patch.object(shot.user32, 'PrintWindow', return_value=0):
+                try:
+                    dib.grab(0)
+                except OSError:
+                    pass
+            recovered = dib.grab(0)
+            report = dib.report()
+            check('gdi_failed_print_releases_surface_and_recovers',
+                  dib.allocations == 3 and report['failures'] == 1 and report['flag_retries'] == 1
+                  and recovered.tobytes() == resized.tobytes())
+            check('gdi_stage_samples_cover_only_successful_frames',
+                  set(report['stages']) == {'prepare', 'print_window', 'bitmap_readback', 'rgb_crop', 'release'}
+                  and all(row['calls'] == 4 and row['total_ms'] >= row['max_ms'] >= 0
+                          for row in report['stages'].values()))
+    finally:
+        baseline.close()
+        dib.close()
+
+
+def test_gdi_prefetch() -> None:
+    draws, closes = [], []
+    frame_four_ready = threading.Event()
+    capture = SimpleNamespace(close=lambda: closes.append(threading.get_ident()), report=dict)
+    source = R._PrefetchedGdi(capture, 10)
+
+    def draw(hwnd):
+        number = len(draws) + 1
+        draws.append((hwnd, threading.get_ident()))
+        if number == 4:
+            frame_four_ready.set()
+        # The second frame simulates an encoder stall after the read completed.
+        ready = time.perf_counter() - (1 if number == 2 else 0)
+        return (hwnd, number), 0.2 if number <= 4 else 0.005, ready
+
+    try:
+        with patch.object(source, '_read', draw):
+            first = source.grab(111)
+            third = source.grab(111)
+            assert frame_four_ready.wait(2)
+            other_window = source.grab(222)
+            check('gdi_prefetch_drops_stale_and_prior_hwnd_frames',
+                  (first, third, other_window) == ((111, 1), (111, 3), (222, 5))
+                  and source.stale == source.discarded_at_close == 1)
+            check('gdi_fast_source_avoids_early_reads', source.pending is None)
+            source.close()
+            check('gdi_dc_closed_on_owning_worker', len(draws) == 5
+                  and closes == [draws[0][1], draws[-1][1]]
+                  and all(t != threading.get_ident() for t in closes))
+    finally:
+        source.close()
+
+
 def test_main_loop_integration() -> None:
     """Exercise main()'s capture loop with a fake window/grab/encoder (no game, no ffmpeg).
 
@@ -246,6 +342,7 @@ def test_main_loop_integration() -> None:
     state = tmp / 'state'
     state.mkdir(parents=True)
     grabs = {'n': 0}
+    first_pixels = []
 
     class FakeStdin:
         def __init__(self) -> None:
@@ -253,6 +350,8 @@ def test_main_loop_integration() -> None:
 
         def write(self, data) -> None:
             self.bytes += len(data)
+            if not first_pixels:
+                first_pixels.extend(data[:3])
 
         def close(self) -> None:
             pass
@@ -267,25 +366,29 @@ def test_main_loop_integration() -> None:
     def fake_find_window(*args, **kwargs):
         return [(0x1234, 'VCMI fake')]
 
-    def fake_grab(hwnd):
+    def fake_grab(self, hwnd):
         grabs['n'] += 1
+        if grabs['n'] == 15:
+            time.sleep(0.10)  # Force CFR padding so it cannot be counted as a new capture.
         if grabs['n'] >= 45:
             (out / 'STOP').write_text('stop', encoding='utf-8')
-        return Image.new('RGB', (128, 96), (0, 0, 0))
+        game = Image.new('RGB', (64, 48))
+        game.paste((191, 41, 79), (0, 0, 4, 4))
+        return game
 
-    originals = (R.vcmi_shot.find_window, R.vcmi_shot.grab, R.subprocess.Popen,
+    originals = (R.vcmi_shot.find_window, R.vcmi_shot.GdiCapture.grab, R.subprocess.Popen,
                  R.shutil.which, sys.argv)
     rc = None
     try:
         R.vcmi_shot.find_window = fake_find_window
-        R.vcmi_shot.grab = fake_grab
+        R.vcmi_shot.GdiCapture.grab = fake_grab
         R.subprocess.Popen = lambda *args, **kwargs: FakeEncoder()
         R.shutil.which = lambda name: sys.executable          # passes the ffmpeg existence check
         sys.argv = ['vcmi_overlay_recorder.py', '--dir', str(state), '--out', str(out),
                     '--fps', '30', '--height', '96', '--health-interval', '0.5']
         rc = R.main()
     finally:
-        (R.vcmi_shot.find_window, R.vcmi_shot.grab, R.subprocess.Popen,
+        (R.vcmi_shot.find_window, R.vcmi_shot.GdiCapture.grab, R.subprocess.Popen,
          R.shutil.which, sys.argv) = originals
     try:
         check('main_loop_exit_zero', rc == 0, f'rc={rc}')
@@ -315,7 +418,14 @@ def test_main_loop_integration() -> None:
               {'ok', 'frames', 'fps_target', 'fps_actual', 'height', 'canvas', 'crf',
                'missed_slots', 'duplicated_frames', 'video', 'bytes', 'elapsed',
                'cache_removed'} <= set(meta))
-        check('main_loop_meta_frames', meta.get('frames') == 45, str(meta.get('frames')))
+        check('scaled_game_keeps_rgb_channel_order', first_pixels == [191, 41, 79])
+        check('main_loop_meta_frames', meta['capture_frames'] == 45
+              and meta['frames'] == 45 + meta['duplicated_frames'] and meta['duplicated_frames'] > 0)
+        stages = meta['stage_timing']
+        check('capture_timing_counts_match_written_frames',
+              stages['capture']['calls'] == stages['write']['calls'] == 45
+              and stages['padding_write']['calls'] == meta['duplicated_frames']
+              and abs(meta['capture_fps'] * meta['capture_loop_seconds'] - 45) < 0.05)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -341,6 +451,8 @@ def main() -> int:
     test_panel_active()
     test_empty_summary()
     test_health_recorder_roundtrip()
+    test_gdi_bitmaps()
+    test_gdi_prefetch()
     test_main_loop_integration()
     test_luma_performance()
     test_cli_help()

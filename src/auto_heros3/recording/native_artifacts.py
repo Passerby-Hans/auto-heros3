@@ -20,13 +20,15 @@ class NativeArtifactsError(RuntimeError):
 
 
 def _dev_build() -> bool:
-    """Explicit local-development override for a recorder rebuilt from a dirty tree.
+    """Explicit local-development switch for a recorder rebuilt from a dirty tree.
 
     A production checkpoint is produced only from a clean exact commit.  When iterating on the
     native panel/bridge we rebuild the recorder from the current dirty tree; that build cannot
-    produce a clean provenance record.  This flag (never set by the launcher) keeps the strict
-    artifact hashes and checkpoint schema checks but allows the dirty build identity so the
-    engine changes can be exercised end-to-end.  It must not be used for release evidence.
+    produce a clean provenance record.  This flag (never set by the launcher, only by the caller's
+    environment) keeps the strict artifact hashes and checkpoint schema checks but allows the
+    dirty build identity so the engine changes can be exercised end-to-end.  It must not be used
+    for release evidence, and it is the ONLY way to load a checkpoint marked as a development
+    build: the checkpoint's own marker no longer opts a default launch into dev mode.
     """
     return os.environ.get('AUTO_HEROS3_NATIVE_DEV') == '1'
 
@@ -125,15 +127,29 @@ def load_native_artifacts(root: Path, *, obs_dir: Path | None = None) -> dict:
     checkpoint = _json(checkpoint_path)
     _require(checkpoint.get('schema') == 'a3-native-checkpoint/1',
              'native_checkpoint_schema', str(checkpoint_path))
-    # A deliberately marked local development checkpoint (recorder rebuilt from a dirty tree)
-    # is accepted without the environment flag; every artifact byte is still hash-pinned and
-    # the state/recording records the dirty build identity.  Clean release checkpoints never
-    # carry this marker and keep the strict clean-provenance checks below.
-    dev = _dev_build() or checkpoint.get('validation') == 'not_run_dev_dirty_build'
+    # P2-2 (2026-12-03): a checkpoint that marks itself as a dirty development build must not be
+    # accepted by the default (release) launch path.  The marker used to switch dev mode on
+    # silently, so a release-shaped start accepted a dirty build.  Now only an explicit
+    # AUTO_HEROS3_NATIVE_DEV=1 session may load it, and that session's evidence says so.
+    marked_dev = checkpoint.get('validation') == 'not_run_dev_dirty_build'
+    explicit_dev = _dev_build()
+    if not explicit_dev:
+        if marked_dev:
+            raise NativeArtifactsError(
+                'native_checkpoint_dev_build',
+                f'{checkpoint_path}: checkpoint is a local development build '
+                f'(validation={checkpoint.get("validation")!r}); rebuild the recorder from a '
+                f'clean commit for release evidence, or set AUTO_HEROS3_NATIVE_DEV=1 explicitly '
+                f'for a development session')
+        # A checkpoint that only reports a dirty source tree is the older strict-clean failure,
+        # not the explicit dev-build marker above; both fail closed on the default path.
+        _require(checkpoint.get('source_dirty') is False,
+                 'native_checkpoint_dirty', str(checkpoint_path))
+    dev = explicit_dev
     if dev:
         import warnings
-        warnings.warn('native checkpoint is a dirty development build; not release evidence',
-                      RuntimeWarning, stacklevel=2)
+        warnings.warn('native checkpoint is loaded in explicit development mode; not release '
+                      'evidence', RuntimeWarning, stacklevel=2)
     _require(checkpoint.get('state') == 'built_unvalidated',
              'native_checkpoint_state', str(checkpoint.get('state')))
     commit = checkpoint.get('source_commit')
@@ -228,5 +244,8 @@ def load_native_artifacts(root: Path, *, obs_dir: Path | None = None) -> dict:
     result['known_private_sdl_sha256'] = sorted(set(result['known_private_sdl_sha256'] + [private_sha]))
     result.update(private_sdl_sha256=private_sha, source_commit=commit,
                   checkpoint_path=checkpoint_path, checkpoint_sha256=checkpoint_sha,
-                  obs_dir=obs_dir, artifacts=verified)
+                  obs_dir=obs_dir, artifacts=verified,
+                  # P2-2: every caller/evidence can distinguish a development session from a
+                  # release build instead of treating both as trusted media provenance.
+                  dev_build=dev, release_evidence=not dev)
     return result

@@ -57,6 +57,23 @@ def _wait_no_client(timeout: float = 90.0) -> list[int]:
     return _client_pids()
 
 
+def _settlement_fresh(payload: dict) -> bool:
+    """True when the payload carries a valid battle settlement published after the run started.
+
+    P2-1 (2026-12-03): a state_error interrupt leaves no enemies in the last battle payload, and
+    the old "ended = no enemies" test counted it as a completed battle.  A run is only complete
+    when the bridge published a *new* settlement (``ts`` after the run's start).
+    """
+    result = payload.get('state_battle_result') or {}
+    start_ms = payload.get('started_ts_ms')
+    ts = result.get('ts')
+    return (result.get('valid') is True
+            and not isinstance(ts, bool)
+            and isinstance(ts, (int, float))
+            and isinstance(start_ms, (int, float))
+            and ts >= start_ms)
+
+
 def _run_battle(seed: int, args: argparse.Namespace) -> dict:
     cmd = [sys.executable, '-X', 'utf8', str(LIVECHECK),
            '--seed', str(seed), '--grind', '--grind-army', args.grind_army,
@@ -98,6 +115,11 @@ def _run_battle(seed: int, args: argparse.Namespace) -> dict:
             payload = {}
     calls = payload.get('calls') or []
     interrupts = [c.get('reason') for c in calls if c.get('status') == 'interrupted']
+    # P2-1: "ended" cannot mean "no enemies in the last payload" - a state_error interrupt also
+    # has no enemies.  The battle is only complete when the bridge published a valid settlement
+    # after this run started.
+    settled_result = payload.get('state_battle_result') or {}
+    settled = _settlement_fresh(payload)
     result.update({
         'calls': len(calls),
         'battle_seconds': payload.get('battle_seconds'),
@@ -106,7 +128,11 @@ def _run_battle(seed: int, args: argparse.Namespace) -> dict:
         'completed_calls': sum(1 for c in calls if c.get('ok')),
         'orders': sum(int(c.get('orders') or 0) for c in calls),
         'rounds_played': sum(int(c.get('rounds_played') or 0) for c in calls),
-        'ended': bool(calls) and not calls[-1].get('enemies'),
+        'started': (payload.get('start') or {}).get('ok') is True,
+        'settled': settled,
+        'battle_result': ({k: settled_result.get(k) for k in
+                           ('outcome', 'we_won', 'result_name', 'ts')} if settled else None),
+        'ended': bool(calls) and not calls[-1].get('enemies') and settled,
         'final_status': payload.get('final_status'),
         'grind_army': payload.get('grind_army'),
         'recording': None,
@@ -120,6 +146,7 @@ def _run_battle(seed: int, args: argparse.Namespace) -> dict:
             'durations': [f.get('duration') for f in validation.get('files') or []],
             'decode_error_lines': sum((f.get('decode') or {}).get('error_lines', 0)
                                       for f in validation.get('files') or []),
+            'problems': validation.get('problems') or [],
         }
     leftovers = _wait_no_client(args.client_wait_seconds)
     result['client_leftover'] = leftovers
@@ -165,8 +192,9 @@ def main(argv: list[str] | None = None) -> int:
         result = _run_battle(seed, args)
         batch['battles'].append(result)
         print(json.dumps({k: result.get(k) for k in
-                          ('seed', 'exit', 'ended', 'calls', 'battle_seconds', 'wall_seconds',
-                           'interrupts', 'new_crash_files', 'client_leftover')},
+                          ('seed', 'exit', 'started', 'settled', 'ended', 'calls',
+                           'battle_seconds', 'wall_seconds', 'interrupts',
+                           'new_crash_files', 'client_leftover')},
                          ensure_ascii=False))
         if result.get('recording'):
             print(json.dumps({'recording': result['recording']}, ensure_ascii=False))
@@ -174,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
             print('  tail:', result.get('stdout_tail'), result.get('stderr_tail'))
         if result.get('client_leftover'):
             print('  WARNING: VCMI client still running:', result['client_leftover'])
-        (out / 'report.json').write_text(json.dumps(batch, ensure_ascii=False, indent=1),
+        (out / 'report.json').write_text(json.dumps(batch, ensure_ascii=False, indent=1, default=str),
                                          encoding='utf-8')
     batch['wall_seconds'] = round(time.time() - t0, 1)
     battles = batch['battles']
@@ -192,16 +220,20 @@ def main(argv: list[str] | None = None) -> int:
             if duration is not None), 1)
         batch['recorded_bytes_total'] = sum((item.get('recording') or {}).get('bytes', 0)
                                             for item in battles)
-    batch['ok'] = batch['battles_ok'] == len(battles)
+    # P2-1: a recorded battle is only OK when its mp4/manifest evidence validated too.
+    batch['ok'] = (batch['battles_ok'] == len(battles)
+                    and (not args.record or batch.get('recordings_ok') == len(battles)))
     batch['finished'] = time.strftime('%Y-%m-%d %H:%M:%S')
-    (out / 'report.json').write_text(json.dumps(batch, ensure_ascii=False, indent=1),
+    (out / 'report.json').write_text(json.dumps(batch, ensure_ascii=False, indent=1, default=str),
                                      encoding='utf-8')
     summary = [f"batch long test {batch['started']} -> {batch['finished']}",
                f"battles: {batch['battles_ok']}/{len(battles)} ok; "
                f"wall={batch['wall_seconds']}s; battle_total={batch['battle_seconds_total']}s"]
     for item in battles:
         summary.append(
-            f"  seed={item['seed']} exit={item['exit']} ended={item.get('ended')} "
+            f"  seed={item['seed']} exit={item['exit']} started={item.get('started')} "
+            f"settled={item.get('settled')} ended={item.get('ended')} "
+            f"outcome={(item.get('battle_result') or {}).get('outcome')} "
             f"calls={item.get('calls')} battle={item.get('battle_seconds')}s "
             f"interrupts={item.get('interrupts')} crashes={item.get('new_crash_files')}")
         if item.get('recording'):

@@ -122,9 +122,12 @@ def test_w0_contract_pinned() -> None:
     check('W0-3c pinned EXE hash matches the built client', status.get('match') is True,
           f"actual={(status.get('actual_sha256') or '')[:12]} "
           f"expected={(status.get('expected_sha256') or '')[:12]}")
-    check('W0-3d contract built_from_commit sources match current HEAD',
-          status.get('source_matches_head') is True,
-          f"built={status.get('built_from_commit')} head={status.get('repo_head')}")
+    check('W0-3d contract build inputs still match the pinned client sources',
+          status.get('source_inputs_match') is True,
+          f"pinned={(status.get('pinned_source_inputs_sha256') or '')[:12]} "
+          f"current={(status.get('source_inputs_sha256') or '')[:12]} "
+          f"built={status.get('built_from_commit')} head={status.get('repo_head')} "
+          f"fallback={status.get('source_matches_head')}")
 
 
 # ------------------------------------------------------------------ W1: action trust

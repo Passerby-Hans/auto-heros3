@@ -194,10 +194,17 @@ def main() -> int:
         blocked = M.game_act('build', {'town': 0, 'id': 8}, request_id='test-lease-bad')
         check('lease_token_mismatch_rejected', blocked.get('ok') is False
               and 'token' in str(blocked.get('error', '')), str(blocked.get('error'))[:70])
-        M.lease_acquire()
+        # This test deliberately tampered with its own lease file; the foreign token is not
+        # "another writer holding a valid lease", so take the lease back explicitly.  The plain
+        # lease_acquire() now correctly refuses to overwrite a valid-looking foreign lease.
+        retaken = M.lease_acquire(force=True, reason='live test restored its own tampered lease')
+        check('lease_retake_after_tamper', retaken.get('ok') is True, str(retaken.get('error')))
 
         # 5) build: completed only when the building really appeared.
-        M.debug_resources({'gold': 50000})
+        # The debug channel sets absolute amounts; fund every resource the target building
+        # needs so a random scenario start cannot turn this into a "no resources" rejection
+        # (the earlier 16/20 failure mode was an unhelpful None/None detail).
+        M.debug_resources({'gold': 50000, 'wood': 500, 'ore': 500})
         turn_deadline = time.time() + 90
         while time.time() < turn_deadline:
             if M._agent().state(timeout=10).get('making_turn'):
@@ -214,7 +221,7 @@ def main() -> int:
                 continue
             time.sleep(1)
         check('build_completed', res.get('status') == 'completed' and res.get('ok') is True,
-              f"{res.get('status')} {res.get('evidence')}")
+              f"{res.get('status')} {res.get('evidence')} {res.get('error')}")
         check('build_evidence_is_diff', 'appeared' in str(res.get('evidence', '')),
               str(res.get('evidence'))[:70])
         action_id = res.get('action_id')

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import base64
 import json
 import os
 import re
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -50,6 +52,7 @@ for _path in (str(_REPO), str(_REPO / 'tools'), str(_REPO / 'src')):
         sys.path.insert(0, _path)
 
 from auto_heros3.paths import repo_root  # noqa: E402
+from auto_heros3.recording.lock_guard import recording_lock_guard  # noqa: E402
 
 ROOT = repo_root(_HERE)
 if ROOT != _REPO:  # pragma: no cover - a layout/resolver disagreement must fail loudly
@@ -74,6 +77,27 @@ MAP_NAME_RE = re.compile(r'^[A-Za-z0-9 _\-./\\:]+$')
 # The client is pinned: this file records the binary hash + frozen bridge behaviour, so an MCP
 # change is validated against a known engine instead of silently assuming a new one.
 CONTRACT_FILE = ROOT / 'tools' / 'bridge_contract.json'
+# Client build inputs: the patch sources the deployed client binary is built from.  A commit
+# label alone cannot describe a build made from an uncommitted working tree (2026-12-03 audit:
+# HEAD moved past the build commit and the provenance check reported false drift).  The contract
+# pins a deterministic digest of these files instead.
+CLIENT_BUILD_INPUTS = (
+    'platform/vcmi-patch/client/AgentBridge.cpp',
+    'platform/vcmi-patch/client/AgentBridge.h',
+    'platform/vcmi-patch/apply.py',
+)
+
+
+def client_build_inputs_digest() -> str | None:
+    """Digest of the client patch inputs (fixed order, name + content hash each)."""
+    import hashlib
+    digest = hashlib.sha256()
+    for relative in CLIENT_BUILD_INPUTS:
+        file_sha = sha256_file(ROOT / relative)
+        if file_sha is None:
+            return None
+        digest.update(relative.encode('utf-8') + b'\0' + file_sha.encode('ascii') + b'\n')
+    return digest.hexdigest()
 
 
 def load_bridge_contract() -> dict:
@@ -129,6 +153,119 @@ class StaleStateError(BridgeError):
     """The state.json snapshot is not from this session, is too old, or the client is dead."""
 
 
+_BACKUP_SCHEMA = 'a3-config-backup/1'
+
+
+@dataclass(frozen=True)
+class _ConfigBackup:
+    token: str
+    raw: bytes | None
+    restore_id: str | None = None
+
+
+def _replace_bytes(path: Path, raw: bytes) -> None:
+    temp = path.with_name(f'{path.name}.{uuid.uuid4().hex}.tmp')
+    try:
+        with temp.open('xb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+def _write_backup_file(path: Path, kind: str, token: str, raw: bytes,
+                       restore_id: str | None = None) -> None:
+    envelope = {'schema': _BACKUP_SCHEMA, 'kind': kind, 'token': token,
+                'raw_b64': base64.b64encode(raw).decode('ascii')}
+    if restore_id:
+        envelope['restore_id'] = restore_id
+    _replace_bytes(path, json.dumps(envelope).encode('utf-8'))
+
+
+def _read_backup_file(path: Path, kind: str) -> _ConfigBackup | None:
+    """Read a recovery record, including raw backups written by older clients."""
+    try:
+        payload = path.read_bytes()
+    except OSError:
+        return None
+    try:
+        data = json.loads(payload.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = None
+    if isinstance(data, dict) and data.get('schema') == _BACKUP_SCHEMA:
+        if data.get('state') == 'consumed' and data.get('kind') == kind:
+            return _ConfigBackup(data.get('token', ''), None)
+        restore_id = data.get('restore_id')
+        if restore_id is not None and not (isinstance(restore_id, str)
+                                           and re.fullmatch(r'[0-9a-f]{32}', restore_id)):
+            return None
+        if (data.get('kind') != kind or not isinstance(data.get('token'), str)
+                or not isinstance(data.get('raw_b64'), str)):
+            return None
+        try:
+            raw = base64.b64decode(data['raw_b64'], validate=True)
+        except ValueError:
+            return None
+        return _ConfigBackup(data['token'], raw, restore_id)
+    if isinstance(data, dict) and data.get('schema') is not None:
+        # Unknown/foreign envelope schema: never write it into a user config.
+        return None
+    if b'a3-config-backup' in payload:
+        # Truncated new envelope: refuse instead of treating the fragment as a legacy backup.
+        return None
+    try:
+        text = payload.decode('utf-8-sig')
+        if kind == 'battle':
+            text = re.sub(r'(?m)^\s*//[^\n]*$', '', text)
+        legacy_data = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(legacy_data, dict):
+        return None
+    return _ConfigBackup('legacy', payload)
+
+
+def _restore_config(path: Path, backup_file: Path, kind: str, token: str | None) -> None:
+    # Pin the generation before waiting. A delayed stop must not adopt a subsequent launch.
+    pending = _read_backup_file(backup_file, kind)
+    if pending is None or (token is not None and pending.token != token):
+        return
+    with recording_lock_guard(path, wait=True):
+        backup = _read_backup_file(backup_file, kind)
+        if backup is None or backup.token != pending.token:
+            return
+        if backup.raw is not None:
+            restore_id = backup.restore_id or uuid.uuid4().hex
+            stage = path.with_name(f'.{path.name}.{restore_id}.restore')
+            if backup.restore_id is None:
+                # Persist the staged bytes before publishing their name. Moving this file
+                # commits the restore. After a crash its absence proves the move already ran.
+                _replace_bytes(stage, backup.raw)
+                try:
+                    _write_backup_file(backup_file, kind, backup.token, backup.raw, restore_id)
+                except OSError:
+                    stage.unlink(missing_ok=True)
+                    raise
+            if stage.exists():
+                os.replace(stage, path)
+        backup_file.unlink()
+
+
+def _patch_config(path: Path, backup_file: Path, kind: str, original: bytes,
+                  payload: bytes) -> str:
+    """Called under the target guard. Publish recovery data before changing the user file."""
+    if backup_file.exists():
+        raise BridgeError(f'unresolved {kind} backup: {backup_file}')
+    backup_file.parent.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    _write_backup_file(backup_file, kind, token, original)
+    atexit.register(_restore_config, path, backup_file, kind, token)
+    _replace_bytes(path, payload)
+    return token
+
+
 @dataclass
 class Session:
     session_id: str = ''
@@ -160,7 +297,7 @@ class Session:
         # identity check: same process, not a recycled PID
         if self.client_create_time is not None:
             try:
-                if abs(p.create_time() - self.client_create_time) > 1.0:
+                if p.create_time() != self.client_create_time:
                     return False
             except psutil.Error:
                 return False
@@ -210,9 +347,9 @@ class VcmiAgent:
         self.max_state_age = max_state_age
         self.proc = None
         self.hwnd: int | None = None
-        self._settings_backup: tuple[Path, bytes] | None = None
+        self._settings_backup: str | None = None
         self._settings_backup_file = self.dir / 'vcmi-settings-backup.bin'
-        self._battle_backup: tuple[Path, bytes] | None = None
+        self._battle_backup: str | None = None
         self._battle_backup_file = self.dir / 'vcmi-persistent-storage-backup.bin'
         self.audio_sink_path = self.dir / 'game-audio.raw'
         self.audio_ready_path = self.dir / 'audio-relay.ready'
@@ -224,6 +361,9 @@ class VcmiAgent:
         self.audio_driver_explicit = bool(os.environ.get('AUTO_HEROS3_AUDIO_DRIVER', '').strip())
         self.sdl_deployment: dict = {}
         self._sdl_stage_active = False
+        # P2-2: native recorder build provenance (explicit dev session vs release evidence).
+        self._native_dev_build = False
+        self._native_release_evidence = True
         a3path = os.environ.get('AUTO_HEROS3_A3CAPTURE_FILE',
                                 str(self.dir / 'a3capture.raw'))
         self.a3capture_file = Path(a3path)
@@ -357,8 +497,17 @@ class VcmiAgent:
         pinned_protocol = client.get('protocol')
         built_from = client.get('built_from_commit')
         repo_head = _git_out('rev-parse', '--short', 'HEAD')
+        # Preferred provenance: the pinned digest of the client build inputs.  The commit-based
+        # fallback remains for contracts written before the digest existed.
+        pinned_inputs = client.get('build_inputs_sha256')
+        current_inputs = client_build_inputs_digest()
+        source_inputs_match: bool | None = None
+        if isinstance(pinned_inputs, str) and pinned_inputs and current_inputs:
+            source_inputs_match = (pinned_inputs == current_inputs)
         source_matches_head: bool | None = None
-        if built_from and repo_head:
+        if source_inputs_match is not None:
+            source_matches_head = source_inputs_match
+        elif built_from and repo_head:
             if built_from == repo_head:
                 source_matches_head = True
             else:
@@ -379,6 +528,9 @@ class VcmiAgent:
             'built_from_commit': built_from,
             'repo_head': repo_head,
             'source_matches_head': source_matches_head,
+            'source_inputs_match': source_inputs_match,
+            'pinned_source_inputs_sha256': pinned_inputs,
+            'source_inputs_sha256': current_inputs,
         }
 
     # ------------------------------------------------------------------ audio relay
@@ -408,6 +560,9 @@ class VcmiAgent:
         from auto_heros3.runtime.sdl_deployment import deploy_sdl, SdlDeploymentError
         try:
             artifacts = load_native_artifacts(ROOT)
+            self._native_dev_build = bool(artifacts.get('dev_build'))
+            self._native_release_evidence = bool(
+                artifacts.get('release_evidence', not self._native_dev_build))
             # A failure after atomic replacement but before receipt publication
             # must still trigger the launcher's canonical-original rollback.
             self._sdl_stage_active = True
@@ -415,7 +570,8 @@ class VcmiAgent:
         except (NativeArtifactsError, SdlDeploymentError) as exc:
             raise BridgeError(str(exc)) from exc
         self._print(f'[agent] managed private SDL2.dll verified '
-                    f'sha256={self.sdl_deployment["sha256"][:12]}')
+                    f'sha256={self.sdl_deployment["sha256"][:12]}'
+                    + (' [DEV BUILD: not release evidence]' if self._native_dev_build else ''))
 
     def _rollback_failed_sdl_stage(self) -> None:
         if not self._sdl_stage_active:
@@ -591,9 +747,9 @@ class VcmiAgent:
             self._ensure_private_sdl()
         else:
             self._restore_private_sdl()
-        self._patch_video_settings()
-        self._patch_battle_settings()
         try:
+            self._patch_video_settings()
+            self._patch_battle_settings()
             self._start_audio_relay()
         except Exception:
             self._restore_video_settings()
@@ -708,6 +864,8 @@ class VcmiAgent:
         else:
             sess.notes.append(f'audio_sink=disk raw={self.audio_sink_path} '
                               f'format=s16le/44100/2 physical_endpoint_untouched=true')
+        if self._native_dev_build:
+            sess.notes.append('native_dev_build=true release_evidence=false')
         if self.display_index is not None:
             sess.notes.append(f'target_display_index={self.display_index} '
                               f'first_placement_kept=true')
@@ -759,72 +917,43 @@ class VcmiAgent:
         disk sink has real game audio to write; the exact original bytes are restored after the
         owned client stops (or on abort).  No physical endpoint is muted here.
         """
-        if self._settings_backup is not None:
-            return
         path = VCMI_SETTINGS
-        try:
-            raw = path.read_bytes()
-        except OSError as exc:
-            raise BridgeError(f'cannot read VCMI settings for session launch: {exc}') from exc
-        try:
-            data = json.loads(raw.decode('utf-8-sig'))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BridgeError(f'cannot parse VCMI settings for session launch: {exc}') from exc
-        if self.display_index is not None:
-            video = data.setdefault('video', {})
-            if not isinstance(video, dict):
-                raise BridgeError('VCMI video settings is not an object')
-            video['displayIndex'] = int(self.display_index)
-            video['fullscreen'] = False
-            video['resolution'] = {'width': 1024, 'height': 768}
-        # The game writes its audio to the SDL disk sink, never to the physical endpoint.  Raise
-        # only zero volumes (a user who chose e.g. 10 keeps 10); restore exact bytes later.
-        general = data.setdefault('general', {})
-        if isinstance(general, dict):
-            general.setdefault('music', 30)
-            general.setdefault('sound', 40)
-            if general['music'] == 0:
-                general['music'] = 30
-            if general['sound'] == 0:
-                general['sound'] = 40
-        payload = json.dumps(data, ensure_ascii=False, indent=4).encode('utf-8')
-        try:
-            path.write_bytes(payload)
-        except OSError as exc:
-            raise BridgeError(f'cannot write VCMI settings for session launch: {exc}') from exc
-        self._settings_backup = (path, raw)
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-            self._settings_backup_file.write_bytes(raw)
-        except OSError as exc:
-            # Keep the in-memory backup: stop()/atexit can still restore it.
-            self._print(f'[agent] WARNING: cannot persist settings backup: {exc}')
-        atexit.register(self._restore_video_settings)
-        self._print(f'[agent] patched settings {path}; display_index={self.display_index}')
+        with recording_lock_guard(path, wait=True):
+            if self._settings_backup is not None:
+                pending = _read_backup_file(self._settings_backup_file, 'settings')
+                if pending and pending.token == self._settings_backup:
+                    return
+            try:
+                raw = path.read_bytes()
+            except OSError as exc:
+                raise BridgeError(f'cannot read VCMI settings for session launch: {exc}') from exc
+            try:
+                data = json.loads(raw.decode('utf-8-sig'))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BridgeError(f'cannot parse VCMI settings for session launch: {exc}') from exc
+            if self.display_index is not None:
+                video = data.setdefault('video', {})
+                if not isinstance(video, dict):
+                    raise BridgeError('VCMI video settings is not an object')
+                video['displayIndex'] = int(self.display_index)
+                video['fullscreen'] = False
+                video['resolution'] = {'width': 1024, 'height': 768}
+            # The game writes its audio to the SDL disk sink, never to the physical endpoint.  Raise
+            # only zero volumes (a user who chose e.g. 10 keeps 10); restore exact bytes later.
+            general = data.setdefault('general', {})
+            if isinstance(general, dict):
+                general.setdefault('music', 30)
+                general.setdefault('sound', 40)
+                if general['music'] == 0:
+                    general['music'] = 30
+                if general['sound'] == 0:
+                    general['sound'] = 40
+            payload = json.dumps(data, ensure_ascii=False, indent=4).encode('utf-8')
+            self._settings_backup = _patch_config(
+                path, self._settings_backup_file, 'settings', raw, payload)
 
     def _restore_video_settings(self) -> None:
-        path, raw = VCMI_SETTINGS, None
-        if self._settings_backup is not None:
-            path, raw = self._settings_backup
-            self._settings_backup = None
-        elif self._settings_backup_file.exists():
-            # A different VcmiAgent instance (session_stop constructs a fresh one) or an
-            # MCP restart must still restore the user's settings.
-            try:
-                raw = self._settings_backup_file.read_bytes()
-            except OSError:
-                raw = None
-        if raw is None:
-            return
-        try:
-            path.write_bytes(raw)
-            try:
-                self._settings_backup_file.unlink()
-            except OSError:
-                pass
-            self._print(f'[agent] restored VCMI settings {path}')
-        except OSError as exc:                      # pragma: no cover - best effort
-            self._print(f'[agent] WARNING: cannot restore VCMI settings: {exc}')
+        _restore_config(VCMI_SETTINGS, self._settings_backup_file, 'settings', self._settings_backup)
 
     def _patch_battle_settings(self) -> None:
         """Temporarily write the requested battle-only setup into persistentStorage.json.
@@ -836,59 +965,34 @@ class VcmiAgent:
         """
         if not self.battle_only:
             return
-        if self._battle_backup is not None:
-            return
         path = VCMI_PERSISTENT
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            raw = b'{}'
-        try:
-            text = raw.decode('utf-8-sig') or '{}'
-            # VCMI's JSON dialect allows comments (the stock persistentStorage.json starts with
-            # "// game" section markers).  Only whole-line comments occur here; strip them for the
-            # temporary rewrite and restore the exact original bytes on stop.
-            text = re.sub(r'(?m)^\s*//[^\n]*$', '', text)
-            data = json.loads(text)
-            if not isinstance(data, dict):
-                data = {}
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise BridgeError(f'cannot parse VCMI persistent storage: {exc}') from exc
-        data['battleModeSettings'] = self.battle_only
-        payload = json.dumps(data, ensure_ascii=False, indent=4).encode('utf-8')
-        try:
-            path.write_bytes(payload)
-        except OSError as exc:
-            raise BridgeError(f'cannot write VCMI persistent storage: {exc}') from exc
-        self._battle_backup = (path, raw)
-        try:
-            self._battle_backup_file.write_bytes(raw)
-        except OSError as exc:
-            self._print(f'[agent] WARNING: cannot persist battle settings backup: {exc}')
-        atexit.register(self._restore_battle_settings)
-        self._print(f'[agent] patched battle-only settings {path}')
+        with recording_lock_guard(path, wait=True):
+            if self._battle_backup is not None:
+                pending = _read_backup_file(self._battle_backup_file, 'battle')
+                if pending and pending.token == self._battle_backup:
+                    return
+            try:
+                raw = path.read_bytes()
+            except FileNotFoundError:
+                raw = b'{}'
+            try:
+                text = raw.decode('utf-8-sig') or '{}'
+                # VCMI's JSON dialect allows comments (the stock persistentStorage.json starts with
+                # "// game" section markers).  Only whole-line comments occur here; strip them for the
+                # temporary rewrite and restore the exact original bytes on stop.
+                text = re.sub(r'(?m)^\s*//[^\n]*$', '', text)
+                data = json.loads(text)
+                if not isinstance(data, dict):
+                    data = {}
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise BridgeError(f'cannot parse VCMI persistent storage: {exc}') from exc
+            data['battleModeSettings'] = self.battle_only
+            payload = json.dumps(data, ensure_ascii=False, indent=4).encode('utf-8')
+            self._battle_backup = _patch_config(
+                path, self._battle_backup_file, 'battle', raw, payload)
 
     def _restore_battle_settings(self) -> None:
-        path, raw = VCMI_PERSISTENT, None
-        if self._battle_backup is not None:
-            path, raw = self._battle_backup
-            self._battle_backup = None
-        elif self._battle_backup_file.exists():
-            try:
-                raw = self._battle_backup_file.read_bytes()
-            except OSError:
-                raw = None
-        if raw is None:
-            return
-        try:
-            path.write_bytes(raw)
-            try:
-                self._battle_backup_file.unlink()
-            except OSError:
-                pass
-            self._print(f'[agent] restored VCMI persistent storage {path}')
-        except OSError as exc:                      # pragma: no cover - best effort
-            self._print(f'[agent] WARNING: cannot restore VCMI persistent storage: {exc}')
+        _restore_config(VCMI_PERSISTENT, self._battle_backup_file, 'battle', self._battle_backup)
 
     def _place_and_mute(self) -> None:
         import sys
@@ -927,7 +1031,8 @@ class VcmiAgent:
         while time.time() - t0 < timeout:
             try:
                 p = psutil.Process(pid)
-                if not p.is_running():
+                if (not p.is_running() or (sess.client_create_time is not None
+                                           and p.create_time() != sess.client_create_time)):
                     return True
             except psutil.Error:
                 return True
@@ -1036,7 +1141,29 @@ class VcmiAgent:
             return 'no session (call start() or use a dir with session.json)'
         if not sess.alive():
             return f'owned client pid={sess.client_pid} is not running'
+        # An empty/partial JSON object is not a game-over snapshot.  Treating `{}` as
+        # `in_game=false` turned a lost observation into a normal battle end (P1-2 review);
+        # a genuine ended snapshot still carries the protocol/ts/session evidence.
+        if not isinstance(st, dict) or not st:
+            return 'state.json is empty (not a snapshot)'
+        if 'in_game' not in st:
+            return 'state.json has no in_game flag'
         if not st.get('in_game'):
+            # The patched C++ client writes only {"in_game": false, "ts": <game-time>,
+            # "battle_result": {...}} once it loses the callback.  `ts` is the game clock, not
+            # an epoch timestamp, and there is no protocol/ts_wall on this terminal snapshot;
+            # requiring them classified every real defeat as a state-read failure (round-3
+            # review).  Still reject empty/partial objects so `{}` can never look like a battle
+            # end.
+            has_timestamp = any(isinstance(st.get(key), (int, float))
+                                and not isinstance(st.get(key), bool)
+                                for key in ('ts', 'ts_wall'))
+            if not has_timestamp:
+                return 'state.json is not a valid ended-game snapshot'
+            if 'battle_result' in st and not isinstance(st.get('battle_result'), dict):
+                return 'state.json has an invalid battle_result'
+            if st.get('protocol') is not None and st.get('protocol') != 2:
+                return f"unsupported protocol {st.get('protocol')!r} (expected 2)"
             return 'in_game=false'
         if st.get('protocol') != 2:
             return f"unsupported protocol {st.get('protocol')!r} (expected 2)"
@@ -1268,7 +1395,7 @@ class VcmiAgent:
             create_time = float(proc.create_time())
         except psutil.Error as exc:
             raise StaleStateError(f'client pid {pid} is not alive: {exc}') from exc
-        if sess.client_create_time and abs(create_time - float(sess.client_create_time)) > 2.0:
+        if sess.client_create_time is not None and create_time != sess.client_create_time:
             raise StaleStateError(
                 f'client pid {pid} was reused by another process (create-time mismatch); '
                 'refusing a stale screenshot')

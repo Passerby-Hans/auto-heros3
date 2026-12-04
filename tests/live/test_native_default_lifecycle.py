@@ -57,10 +57,11 @@ async def phase(args, out, mode, evidence, baseline, all_pids, artifacts):
     from mcp.client.stdio import stdio_client
 
     out.mkdir()
+    # select_map may resolve an alternate save-slot subdir; build the env afterwards so both use it.
+    target, evidence['game_target'] = H.select_map(out, args.save)
     env = H.isolated_env(out, default_path=True)
     if mode == 'legacy_missing_module':
         env['AUTO_HEROS3_AUDIO_DRIVER'] = 'disk'
-    target, evidence['game_target'] = H.select_map(out, args.save)
     evidence.update(mode=mode, started_at=time.time(), ok=False)
     before_settings = contents(H.SETTINGS)
     owned_game = owned_recorder = None
@@ -284,6 +285,7 @@ def main():
             if baseline is not None:
                 after = H.endpoint_snapshot()
                 evidence['endpoint_after'] = H.endpoint_comparison(baseline, after, pids)
+            evidence['save_slot_cleanup'] = H.cleanup_save_slot()
             evidence['ok'] = bool(evidence.get('all_phases_passed') and evidence.get('baseline_files_restored')
                                   and evidence.get('endpoint_after', {}).get('ok'))
         except BaseException as exc:

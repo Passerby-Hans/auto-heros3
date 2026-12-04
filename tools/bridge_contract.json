@@ -3,9 +3,15 @@
  "purpose": "Pinned VCMI agent client (bridge protocol v2). The MCP/agent layer is expected to adapt to this binary, not the other way around.",
  "client": {
   "exe": "vendor/vcmi-src/build/bin/VCMI_client.exe",
-  "sha256": "6d8b859316935cead09b8ba6681d1e14eae02587a38d8173062ed9d8a627f150",
-  "built_at": "2026-11-15 16:08:07",
-  "built_from_commit": "180f40f",
+  "sha256": "bbef024f5c5ed9286ffe7cfe9ba78cdbb15a8ee4991944036bf1a540b3a93808",
+  "built_at": "2026-12-03 20:38:56",
+  "built_from_commit": "c558d86",
+  "build_inputs_sha256": "8adb5c36dd89f63f5bcff2fe3141cbbfff40f102a2fc4b6285b7abbe1ce41725",
+  "build_inputs": [
+   "platform/vcmi-patch/client/AgentBridge.cpp",
+   "platform/vcmi-patch/client/AgentBridge.h",
+   "platform/vcmi-patch/apply.py"
+  ],
   "protocol": 2
  },
  "frozen_behaviour": [
@@ -38,5 +44,5 @@
   "hero exchange (T41): CExchangeWindow is created for a server CGarrisonDialogQuery when two heroes meet (one hero moves onto the other) or when a hero enters a town that has a garrison hero; the bridge records the query id (INFO hero_exchange_window) and close_window closes the window AND answers the query exactly like its OK button (selectionMade(0, query)), so the server is not left waiting. transfer/merge between two armies are pre-checked against the server's CGameHandler::isAllowedExchange rules (same object, matching pair of an active exchange query, both heroes visiting one town, town<->its visiting/garrison hero) and are refused deterministically with ERR exchange_not_allowed instead of the old silent no-op. end_turn while the exchange window is open is refused with ERR window_open CExchangeWindow hint=close_window_first instead of being swallowed by the blocking query. open_hero_exchange <h1> <h2> reports OK already_open for the recorded pair, ERR exchange_window_open_for_other_pair for another pair, opens the window for a same-town pair, and otherwise returns ERR exchange_not_available with a hint; it cannot create the server query itself (movement does that).",
   "battle-only test harness: `--agent-start BattleOnly` asks the client to build VCMI’s one-off battle map from the \"battleModeSettings\" entry of persistentStorage.json (written by the launcher from the `battle_only` session_start argument) and start the single battle it describes; the server starts the battle immediately and shuts down when it ends, so one client launch = one battle.  Stock VCMI resolves battle-only maps with the auto-fighting AI (CPlayerInterface::battleStart forces quick combat when mapHeader.battleOnly is set); the patched client honors AUTO_HEROS3_BATTLE_ONLY_TACTICAL=1 (exported by the launcher only for battle-only sessions) to keep the battle tactical so the agent can play it."
  ],
- "check_policy": "agent start() hashes the exe and warns (does not refuse) when it differs from this file; it also warns when the client source files differ between built_from_commit and HEAD. A protocol mismatch is a hard error. Update this file deliberately when the client is rebuilt."
+ "check_policy": "agent start() hashes the exe and warns (does not refuse) when it differs from this file; it also warns when the current client build inputs (the build_inputs list, digest in build_inputs_sha256) differ from the pinned ones, and falls back to the legacy built_from_commit..HEAD diff when a contract carries no digest (2026-12-03 audit: a commit label alone cannot describe a build made from an uncommitted working tree, and moving HEAD produced false drift). A protocol mismatch is a hard error. Update this file deliberately when the client is rebuilt."
 }

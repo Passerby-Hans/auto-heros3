@@ -72,6 +72,7 @@ if ROOT != _REPO:  # pragma: no cover - a layout/resolver disagreement must fail
 
 from auto_heros3.paths import runtime_paths_from_env  # noqa: E402
 from auto_heros3.runtime.context import RuntimeContext  # noqa: E402
+from auto_heros3.recording.lock_guard import recording_lock_guard  # noqa: E402
 
 # B0.4c: single owner for the mutable runtime state (lease token / mutation gate / events lock /
 # recorder process handle / writable paths).  The historical module attributes are served by the
@@ -462,8 +463,8 @@ def _atomic_write_json(path: Path, data) -> None:
         pass
 
 
-def _recording_write_json(path: Path, data) -> None:
-    """Publish critical recorder ownership/evidence, propagating every I/O error.
+def _write_durable_json(path: Path, data) -> None:
+    """Publish ownership or delivery evidence, propagating every I/O error.
 
     Callers own rollback: a failed write is never evidence that a spawned host
     exited. Use a unique sibling so cleanup removes only this attempt's file.
@@ -484,6 +485,9 @@ def _recording_write_json(path: Path, data) -> None:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
+
+
+_recording_write_json = _write_durable_json
 
 
 @contextmanager
@@ -767,7 +771,7 @@ _RUN_EVIDENCE_FILES = ('actions.jsonl', 'results.log', 'events.jsonl', 'events_c
                        'overlay.jsonl', 'overlay_history.jsonl', 'overlay.jsonl.prev',
                        'overlay_history.1.jsonl', 'town_info.json', 'army_info.json',
                        'battle_actions.json', 'saves.json', 'unresolved.json',
-                       'last_battle_round.json', 'recording.json', 'recording.lock',
+                       'last_battle_round.json', 'battle_settlement.json', 'recording.json', 'recording.lock',
                        'action_index.json', 'run.json', 'epochs.jsonl', 'segments.jsonl',
                        'restore.json', 'restores.jsonl', 'lease.json', 'ui_tree.json',
                        'terminal.json', 'pause.json', 'prep_summary.json', 'cheat.txt',
@@ -978,7 +982,7 @@ def _rotate_run(archive: bool = True) -> dict:
         # Do not delete the old overlay feed: recording_start rotates it per clip and the
         # archiver copied it already.  Reset only what the new run must not inherit.
         for name in ('actions.jsonl', 'events.jsonl', 'events_cursor.json', 'events_state.json',
-                     'unresolved.json', 'saves.json', 'last_battle_round.json',
+                     'unresolved.json', 'saves.json', 'last_battle_round.json', 'battle_settlement.json',
                      'terminal.json', 'pause.json'):
             try:
                 (_dir() / name).unlink()
@@ -1200,7 +1204,7 @@ _ARCHIVE_FILES = ('actions.jsonl', 'results.log', 'events.jsonl', 'events_cursor
                   'overlay.jsonl', 'overlay_history.jsonl', 'overlay.jsonl.prev',
                   'overlay_history.1.jsonl', 'saves.json', 'run.json', 'epochs.jsonl',
                   'recording.json', 'recording.lock', 'unresolved.json', 'action_index.json',
-                  'last_battle_round.json', 'battle_actions.json', 'town_info.json',
+                  'last_battle_round.json', 'battle_settlement.json', 'battle_actions.json', 'town_info.json',
                   'army_info.json', 'ui_tree.json', 'segments.jsonl', 'lease.json',
                   'terminal.json', 'pause.json', 'prep_summary.json', 'restore.json', 'restores.jsonl',
                   'cheat.txt', _RECORDING_SEGMENTS_FILE)
@@ -4795,11 +4799,61 @@ def _best_move_hex(move_hexes, target_hex):
     return best
 
 
+def _claim_battle_settlement(st: dict | None, agent, run: dict,
+                             call_floor_ms: int | None) -> dict | None:
+    """Deliver the latest result once for this engine and branch, regardless of polling delay."""
+    result = _battle_result(st)
+    if not result or result.get('valid') is not True:
+        return None
+    ts = result.get('ts')
+    if type(ts) is not int or ts <= 0 or ts > time.time() * 1000 + 50:
+        return None
+
+    session = getattr(agent, 'session', None)
+    sid = getattr(session, 'session_id', '')
+    observed_sid = st.get('session_id')
+    if sid and observed_sid and sid != observed_sid:
+        return None
+    sid = sid or observed_sid or ''
+    engine = _json_load(_dir() / 'state_epoch.json', {})
+    floors = [int(start * 1000) for start in (engine.get('started_at'),
+              getattr(session, 'client_create_time', None)) if type(start) in (float, int)]
+    if isinstance(sid, str) and re.fullmatch(r's[0-9]{1,16}', sid):
+        floors.append(int(sid[1:]))  # AgentBridge sessionId is the engine's wall clock at start.
+    # A load advances the timeline even if the client PID and session id stay the same.
+    # A lazily created run.json can postdate the engine, so prefer its proven start above.
+    if run.get('epoch') or not floors:
+        floors.append(int(run['epoch_started_at'] * 1000))
+    if ts < max(floors):
+        return None
+
+    scope = {'run_id': run['run_id'], 'branch_id': run.get('branch_id'),
+             'epoch': run.get('epoch'), 'session_id': sid}
+    path = _dir() / 'battle_settlement.json'
+    with recording_lock_guard(path, wait=True):
+        previous = _json_load(path, {})
+        if (previous.get('scope') == scope and type(previous.get('ts')) is int
+                and ts <= previous['ts']):
+            return None
+        # An older result retained during a later battle is superseded for subsequent polls.
+        _write_durable_json(path, {'scope': scope, 'ts': ts})
+    if call_floor_ms is not None and ts < call_floor_ms:
+        return None
+    return result
+
+
 def _battle_finished_error(exc: BaseException) -> bool:
-    """The battle-only server shuts down after the battle; the state file then reports
-    in_game=false (StaleStateError) and that is a normal end, not an execution error."""
-    text = str(exc).lower()
-    return 'in_game=false' in text or type(exc).__name__.lower() == 'stalestateerror'
+    """True only for the bridge's explicit normal end-of-battle state (``in_game=false``).
+
+    ``StaleStateError`` covers several unrelated conditions (unreadable state.json, an
+    expired snapshot, a session mismatch, a dead client).  Treating every one of them as
+    "battle ended" turned a lost observation into a reported completion - the audit's
+    ``StaleStateError('state.json unreadable')`` injection came back as
+    ``ok=true, completed=1`` with a fabricated ``in_game=false`` evidence line.  Only the
+    normal end message qualifies as a finished battle; everything else stays an unknown
+    observation.
+    """
+    return 'in_game=false' in str(exc).lower()
 
 
 def _read_battle_actions(agent) -> dict:
@@ -4877,6 +4931,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     if thought_text:
         _overlay('thought', thought_text)
     round_guard = uuid.uuid4().hex[:12]
+    call_started_ms = time.time() * 1000.0
     acted: set = set()
     orders: list = []
     completed = 0
@@ -4887,6 +4942,8 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     transient_retries = 0
     interrupted = None
     battle_over = False
+    saw_active_battle = False
+    ended_state = None
     rounds_played = 0
     # Only used for agent-driven calls (thought provided): if a single battle_round(rounds=N)
     # call swallows a large portion of our army (e.g. an enemy area spell between our turns),
@@ -4897,7 +4954,12 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     stall_since = None
 
     def _verify_landed(result, before_signature):
-        """Poll the after-state briefly; report completed only when the battle really changed."""
+        """Poll the after-state briefly; report completed only when the battle really changed.
+
+        Returns (result, status, evidence, ended).  ``ended`` is True only for the explicit
+        normal ``in_game=false`` end, so the caller can still collect this battle's settlement
+        even when the loop exits before it observes the finished state itself.
+        """
         after_lost = False
         after_state = {}
         for attempt in range(4):
@@ -4905,21 +4967,28 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                 after_state = agent.state(timeout=10)
             except Exception as exc:  # noqa: BLE001
                 if _battle_finished_error(exc):
-                    # The last order ended the battle; the state file is gone by design.
-                    return result, 'completed', 'battle ended (state in_game=false)'
+                    # The last order ended the battle; the state file is replaced by the
+                    # explicit in_game=false snapshot by design.
+                    return result, 'completed', 'battle ended (state in_game=false)', True
                 after_state = {}
+                after_lost = True
+                break
+            # An empty/partial JSON object is a lost observation, not a battle-state change
+            # (review 2026-12-03: {} was read as a completed order with no settlement).
+            if not isinstance(after_state, dict) or not after_state or 'battle' not in after_state:
                 after_lost = True
                 break
             after_battle = (after_state.get('battle') or {}) if after_state else {}
             after_signature = _battle_signature(after_battle)
             if before_signature is not None and after_signature != before_signature:
-                return result, 'completed', 'battle state changed (active stack / stack count / hex)'
+                return (result, 'completed',
+                        'battle state changed (active stack / stack count / hex)', False)
             if attempt < 3:
                 time.sleep(0.3)
         if after_lost:
             # The order may or may not have landed; never report a completion that was not seen.
-            return result, 'unknown', 'after-state observation failed; battle outcome unknown'
-        return result, 'submitted', 'bridge accepted; no observable battle change yet'
+            return result, 'unknown', 'after-state observation failed; battle outcome unknown', False
+        return result, 'submitted', 'bridge accepted; no observable battle change yet', False
 
     while rounds_played < rounds and interrupted is None and not battle_over:
         round_done = False
@@ -4935,7 +5004,10 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                                'error': f'{type(exc).__name__}: {exc}'}
                 break
             battle = st.get('battle') or {}
+            if battle.get('active'):
+                saw_active_battle = True
             if not battle.get('active'):
+                ended_state = st
                 battle_over = True
                 break
             if thought_text:
@@ -5062,6 +5134,13 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                         result, order_status, order_evidence = (move_result, move_status,
                                                                 move_evidence)
                         action, landed, hex_used = 'move', True, best
+                    elif move_status == 'unknown':
+                        # The move may already have executed.  Record the MOVE as unknown and
+                        # hand control back: appending a defend order here would hide a command
+                        # that may have landed and the round would look clean (P1-3).
+                        result, order_status, order_evidence = (move_result, 'unknown',
+                                                                move_evidence)
+                        action, landed, hex_used = 'move', False, best
                     elif move_status == 'rejected' and move_evidence == 'not_my_turn':
                         transient_retries += 1
                         if transient_retries > 4:
@@ -5084,6 +5163,11 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                     result, order_status, order_evidence = (defend_result, defend_status,
                                                             defend_evidence)
                     action, landed = 'defend', True
+                elif defend_status == 'unknown':
+                    # Same rule as the move fallback: never continue past an indeterminate order.
+                    result, order_status, order_evidence = (defend_result, 'unknown',
+                                                            defend_evidence)
+                    action, landed = 'defend', False
                 elif defend_status == 'rejected' and defend_evidence == 'not_my_turn':
                     transient_retries += 1
                     if transient_retries > 4:
@@ -5091,8 +5175,17 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                         break
                     time.sleep(0.4)
                     continue
+            bridge_accepted = landed
             if landed:
-                result, order_status, order_evidence = _verify_landed(result, before_signature)
+                result, order_status, order_evidence, ended_now = _verify_landed(
+                    result, before_signature)
+                if ended_now:
+                    battle_over = True
+                # The verifier may downgrade an accepted order to unknown (unreadable/stale
+                # after-state).  Bookkeeping must follow the verified status: the old code kept
+                # `landed=True`, so the order was counted as accepted while the `unknown`
+                # counter stayed 0 and `ok` could still be true (audit P1-2).
+                landed = order_status in ('submitted', 'completed')
             rejected_interrupt = None
             if not landed:
                 rejected_interrupt = {
@@ -5114,7 +5207,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
             orders.append(order_record)
             _ledger({'action': ledger_action,
                      'args': {'stack': active_id, 'target': chosen, 'round_id': round_guard},
-                     'seq': order_record['seq'], 'accepted': bool(landed),
+                     'seq': order_record['seq'], 'accepted': bool(bridge_accepted),
                      'status': order_status, 'evidence': order_evidence,
                      'run_id': run['run_id'], 'branch_id': run['branch_id'],
                      'epoch': run.get('epoch')})
@@ -5133,13 +5226,17 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
             if order_status == 'unknown':
                 interrupted = {'reason': 'order_unknown', 'stack': active_id,
                                'target': chosen, 'seq': order_record['seq'],
-                               'round_id': round_guard}
-                _set_unresolved({'action': 'battle_round', 'args': {'target': target},
-                                 'action_id': round_guard, 'request_id': None,
-                                 'seq': order_record['seq'], 'status': 'unknown',
-                                 'evidence': order_evidence, 'ts': time.time(),
-                                 'run_id': run['run_id'], 'branch_id': run['branch_id'],
-                                 'stack': active_id, 'order_target': chosen})
+                               'round_id': round_guard, 'order_action': action}
+                unresolved_entry = {'action': 'battle_round', 'args': {'target': target},
+                                    'action_id': round_guard, 'request_id': None,
+                                    'seq': order_record['seq'], 'status': 'unknown',
+                                    'evidence': order_evidence, 'ts': time.time(),
+                                    'run_id': run['run_id'], 'branch_id': run['branch_id'],
+                                    'stack': active_id, 'order_action': action,
+                                    'order_target': chosen}
+                if hex_used is not None:
+                    unresolved_entry['order_hex'] = list(hex_used)
+                _set_unresolved(unresolved_entry)
                 _overlay('event', '未决战斗命令（unknown）：后续动作已阻塞，需 resolve_unresolved')
             _overlay('action', f'{ledger_action} {chosen} -> {order_status}')
             if thought_text:
@@ -5148,6 +5245,10 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                 # LLM's thought with a compact step marker after every issued order so the
                 # 思考 panel visibly advances step by step.
                 _overlay('thought', f'{thought_text}  ·  第{len(orders)}步 {active_id} {action}')
+            if battle_over:
+                # The last verified order finished the battle; collect this battle's settlement
+                # in the epilogue instead of issuing more orders.
+                break
             if interrupted is not None:
                 break
             if rejected_interrupt is not None:
@@ -5177,7 +5278,10 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                 interrupted = {'reason': 'state_error', 'error': 'state lost while waiting'}
                 break
             battle = st.get('battle') or {}
+            if battle.get('active'):
+                saw_active_battle = True
             if not battle.get('active'):
+                ended_state = st
                 battle_over = True
                 break
             if st.get('query'):
@@ -5211,17 +5315,19 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
         st = {}
     battle_outcome = None
     if battle_over:
-        # The bridge notes BattleResult in BattleInterface::battleFinished before the result
-        # window appears; state.json keeps it even after in_game flips to false.  Poll briefly
-        # so a battle that ended during the last order is reported as win/lose, never silently.
-        for _attempt in range(12):
-            try:
-                raw = agent.raw_state(timeout=1.0)
-            except Exception:  # noqa: BLE001 - a missing file must not hide the round result
-                raw = None
-            candidate = _battle_result(raw)
-            if candidate:
-                battle_outcome = candidate
+        # An adventure battle can end with a perfectly valid in-game snapshot. A battle-only
+        # client instead publishes its settlement in raw_state after its callback disappears.
+        attempts = 12 if saw_active_battle else 1
+        for attempt in range(attempts):
+            raw = ended_state if attempt == 0 else None
+            if not _battle_result(raw):
+                try:
+                    raw = agent.raw_state(timeout=1.0)
+                except Exception:  # noqa: BLE001 - unreadable settlement is not a victory/defeat
+                    raw = None
+            battle_outcome = _claim_battle_settlement(
+                raw, agent, run, int(call_started_ms) if saw_active_battle else None)
+            if battle_outcome or attempt + 1 == attempts:
                 break
             time.sleep(0.2)
     result = {'ok': completed > 0 and unknown == 0 and interrupted is None, 'orders': orders,
@@ -5257,6 +5363,9 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
         result['status'] = ('completed' if result['ok'] else
                             ('unknown' if unknown else
                              ('submitted' if landed_count else 'idle')))
+    if battle_outcome and not orders and interrupted is None:
+        result.update(status='completed', settlement_only=True,
+                      settled_between_calls=not saw_active_battle)
     _battle_round_record(round_guard, target, orders, result.get('status'), unknown,
                          interrupted, run)
     return result
@@ -6691,7 +6800,15 @@ def _bind_recording_native_owner(rec: dict) -> None:
         owner = json.loads(_recording_lock_path().read_text(encoding='utf-8'))
         if owner.get('mcp_pid') != os.getpid():
             raise RuntimeError('recording_lock_owner_changed')
-        owner.update(native_pid=rec.get('native_pid') or getattr(rec.get('proc'), 'pid', None),
+        native_pid = rec.get('native_pid') or getattr(rec.get('proc'), 'pid', None)
+        native_created = None
+        if native_pid:
+            try:
+                import psutil
+                native_created = psutil.Process(int(native_pid)).create_time()
+            except Exception:  # noqa: BLE001 - identity metadata must not break the recording
+                native_created = None
+        owner.update(native_pid=native_pid, native_create_time=native_created,
                      dir=str(rec['dir']), recording_run_id=rec['recording_run_id'])
         _recording_write_json(_recording_lock_path(), owner)
 
@@ -6757,6 +6874,9 @@ def _libobs_start_client(out: Path, *, client_pid: int, audio_raw: Path,
         'checkpoint_path': str(artifacts['checkpoint_path']),
         'checkpoint_sha256': artifacts['checkpoint_sha256'],
         'artifacts': artifacts['artifacts'],
+        # P2-2: an explicit development session stays distinguishable from release evidence.
+        'dev_build': bool(artifacts.get('dev_build')),
+        'release_evidence': bool(artifacts.get('release_evidence', not artifacts.get('dev_build'))),
     })
     client = ObsRecorder(artifacts['recorder_exe'], obs_dir=artifacts['obs_dir'],
                          outputs_module=artifacts['outputs_module'],

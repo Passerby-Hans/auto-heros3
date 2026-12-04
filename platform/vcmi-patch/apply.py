@@ -285,20 +285,23 @@ def patch_debug_cheat() -> None:
                        '#include <sstream>\n#include <vector>\n#include <string>\n'
                        '#include "../lib/entities/artifact/CArtHandler.h"\n')
     text = cpp.read_text(encoding='utf-8')
-    changed = False
+    normalized = text
     for block in previous_blocks:
-        while block in text:
-            text = text.replace(block, anchor_includes, 1)
-            changed = True
-    if wanted_includes not in text:
-        if text.count(anchor_includes) != 1:
+        while block in normalized:
+            normalized = normalized.replace(block, anchor_includes, 1)
+    # The artifact include only exists in our generated block; a previous patcher could leave
+    # duplicates behind (its legacy-block match treated the full block as its own prefix).
+    generated = '#include "../lib/entities/artifact/CArtHandler.h"\n'
+    if generated in normalized:
+        normalized = normalized.replace(generated, '')
+    if wanted_includes not in normalized:
+        if normalized.count(anchor_includes) != 1:
             log('WARN CGameHandler.cpp: cannot normalise debug cheat includes (anchor count '
-                f'{text.count(anchor_includes)})')
+                f'{normalized.count(anchor_includes)})')
         else:
-            text = text.replace(anchor_includes, wanted_includes, 1)
-            changed = True
-    if changed:
-        cpp.write_text(text, encoding='utf-8')
+            normalized = normalized.replace(anchor_includes, wanted_includes, 1)
+    if normalized != text:
+        cpp.write_text(normalized, encoding='utf-8')
         log('patched server/CGameHandler.cpp (debug cheat includes)')
 
     old_impl = (
@@ -539,12 +542,28 @@ def patch_debug_cheat() -> None:
         '\tLOG_TRACE(logGlobal);\n'
         '}\n'
     )
-    # Upgrade an already-applied older version in place (fresh trees take the insert path below).
-    patch_text_upgrade(
-        cpp, (old_impl,), impl,
-        'void CGameHandler::tick(int millisecondsPassed)\n'
-        '{\n\tturnTimerHandler->update(millisecondsPassed);\n}\n',
-        'debug cheat tick hook')
+    # Upgrade an already-applied older version in place; a pristine upstream tree gets the
+    # original tick() REPLACED (not prefixed) because `impl` already contains the rewritten tick
+    # body.  Passing the old tick as an insert-anchor produced two definitions of
+    # CGameHandler::tick on clean trees (found while validating the clean rebuild: it would have
+    # broken compilation even though apply.py exited 0).
+    plain_tick = ('void CGameHandler::tick(int millisecondsPassed)\n'
+                  '{\n\tturnTimerHandler->update(millisecondsPassed);\n}\n')
+    hook_text = cpp.read_text(encoding='utf-8')
+    if impl not in hook_text:
+        upgraded, action = None, None
+        if old_impl in hook_text:
+            upgraded = hook_text.replace(old_impl, impl, 1)
+            action = 'upgraded server/CGameHandler.cpp (debug cheat tick hook)'
+        elif hook_text.count(plain_tick) == 1:
+            upgraded = hook_text.replace(plain_tick, impl, 1)
+            action = 'patched server/CGameHandler.cpp (debug cheat tick hook)'
+        else:
+            log('WARN CGameHandler.cpp: plain tick anchor found '
+                f'{hook_text.count(plain_tick)} times; debug cheat hook left for marker upgrade')
+        if upgraded is not None:
+            cpp.write_text(upgraded, encoding='utf-8')
+            log(action)
 
     # Some older checkouts/trees carry a slightly different previous cheat block (e.g. a
     # re-cloned vendor tree patched by an older apply.py).  Replace that block by its markers
@@ -830,8 +849,12 @@ def patch_battle_start_grace() -> None:
     BattleStart has been broadcast, the client already shows the initial formation, but the
     first turn has not started.  Battle-only sessions hold for 20 s so the native recorder can
     start before any action; AUTO_HEROS3_BATTLE_START_GRACE_MS overrides the hold (0 disables).
-    Idempotent: the generated block is wrapped in A3_BATTLE_START_GRACE_V2 markers and any
-    earlier variant is replaced, so re-running apply.py never duplicates the local variable.
+
+    Idempotent in both directions: the generated block is wrapped in A3_BATTLE_START_GRACE_V2
+    markers and any earlier variant is replaced, while a *clean upstream tree* (no marker yet)
+    gets the block inserted directly before ``flowProcessor->onBattleStarted``.  The previous
+    version only handled trees that already carried a marker, so a fresh build silently ran
+    without the 20 s hold.
     """
     cpp = TARGET / 'server' / 'battles' / 'BattleProcessor.cpp'
     patch_text(cpp,
@@ -840,17 +863,9 @@ def patch_battle_start_grace() -> None:
                'battle start grace includes')
     text = cpp.read_text(encoding='utf-8')
     anchor = '\tflowProcessor->onBattleStarted(*battle);'
-    if anchor not in text:
-        log(f"WARN {cpp.name}: battle start anchor missing; grace not applied")
-        return
-    marker_start = text.find('\t// A3_BATTLE_START_GRACE_V2')
-    if marker_start == -1:
-        marker_start = text.find('\t// Test-only recording hold:')
-    if marker_start == -1:
-        marker_start = text.find('\t// BattleStart was broadcast;')
-    end = text.find(anchor, marker_start if marker_start != -1 else 0)
-    if marker_start == -1 or end == -1 or end < marker_start:
-        log(f"WARN {cpp.name}: grace insertion point not found")
+    anchor_count = text.count(anchor)
+    if anchor_count != 1:
+        log(f"WARN {cpp.name}: battle start anchor found {anchor_count} times; grace not applied")
         return
     block = (
         '\t// A3_BATTLE_START_GRACE_V2: BattleStart was broadcast; the client already shows the\n'
@@ -871,8 +886,27 @@ def patch_battle_start_grace() -> None:
         '\tif (graceMs > 0)\n'
         '\t\tstd::this_thread::sleep_for(std::chrono::milliseconds(graceMs));\n'
     )
-    cpp.write_text(text[:marker_start] + block + text[end:], encoding='utf-8')
-    log(f'patched {cpp.relative_to(TARGET)} (battle start grace 20000 ms)')
+    marker_start = text.find('\t// A3_BATTLE_START_GRACE_V2')
+    if marker_start == -1:
+        marker_start = text.find('\t// Test-only recording hold:')
+    if marker_start == -1:
+        marker_start = text.find('\t// BattleStart was broadcast;')
+    if marker_start == -1:
+        # Clean upstream source: no marker/block exists yet, insert immediately before the call.
+        insert_at = text.find(anchor)
+        cpp.write_text(text[:insert_at] + block + text[insert_at:], encoding='utf-8')
+        log(f'patched {cpp.relative_to(TARGET)} (battle start grace 20000 ms)')
+        return
+    end = text.find(anchor, marker_start)
+    if end == -1 or end < marker_start:
+        log(f'WARN {cpp.name}: grace marker found but battle start anchor missing after it')
+        return
+    # Replace the whole marker..anchor interval so a re-run can never duplicate the local
+    # variable or the sleep; only write when the bytes actually change.
+    updated = text[:marker_start] + block + text[end:]
+    if updated != text:
+        cpp.write_text(updated, encoding='utf-8')
+        log(f'patched {cpp.relative_to(TARGET)} (battle start grace 20000 ms)')
 
 
 def patch_battle_result_capture() -> None:

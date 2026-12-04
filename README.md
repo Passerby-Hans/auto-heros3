@@ -9,23 +9,9 @@
 
 ## 简体中文
 
-`auto-heros3` 是把 [VCMI](https://vcmi.eu/)（《魔法门之英雄无敌 III》的开源引擎重实现）改造成
-"LLM agent 可以当玩家亲自游玩"的工程：
+`auto-heros3` 让大语言模型通过 MCP 扮演《英雄无敌 III》中的一名玩家。在冒险地图上，模型可以指挥英雄探路、收集资源、经营城镇和招募部队。进入战斗后，它可以指挥兵团移动和攻击，让英雄施放法术。模型根据玩家可见的信息作决定，VCMI 引擎按游戏规则执行指令。[VCMI 引擎](https://vcmi.eu/)
 
-- agent 通过**标准 MCP server**（stdio）接入，用 `game_observe` 读取**玩家可见**局面，用 `game_act` 下达**玩家能做的**动作；
-- 动作在引擎内走正常玩家校验（`CCallback` / `BattleAction`），**不用 GM、不改存档、不开图、不预读 AI 状态**；
-- 关键操作（招兵、雇英雄等）会**模拟真实鼠标点击走完游戏 UI**，观众能完整看到；
-- 每个动作都带前后状态核验与证据（ledger / 事件 / 录像），可复盘、可回放。
-
-> 长期目标：agent 从开局自主经营、招募、战斗、攻城，赢下一整局。
-> 当前状态：打补丁的客户端与标准 MCP 工具面可用，端到端对局已跑通。**固定图 `Key to Victory`
-> （Easy / 红 Castle）上已有两次无辅助胜局：2026-10-26 正式候选局（day 28，`ACCEPT_WITH_DISCLOSURE`）
-> 与 2026-10-28 干净局（day 68，墙钟 41m27s；无作弊、无读档、无调试资源、无外部攻略、单 LLM 玩家，
-> 452 条动作来源全为 LLM，3 段 1080p 全程录像独立审计 PASS）。**
-> 披露：固定图已被反复游玩（地图熟悉度已披露），单局 ≠ 跨地图胜率；**盲图 / 多图的正式公平验收仍未完成**。
-> 录制：默认已切换为自有 native **libobs / a3capture / shared_memory** 链路（2026-11-09 完成默认推广；
-> 2026-11-10 真实 VCMI 90 分钟长录复核通过），显式 `legacy`/`disk` 回退保留；离线回归
-> **46 套 / 1529 项断言** 全部通过（2026-11-10 复核 1529/1529）。
+你可以让模型从一张冒险地图开始玩，也可以用种子生成双方军队和战场，直接开打一场战斗。想看看模型是怎么打的，可以录下游戏画面和声音，再对照操作日志回看关键回合。
 
 ### 已实现能力
 
@@ -37,18 +23,16 @@
 | 感知 | 路径预览（引擎寻路，含传送/上船标记） | `path_preview` |
 | 经营 | 建造、招兵、兵种升级、拆/合/换兵、市场交易 | `game_act` `town_info` `army_info` |
 | 英雄 | 招第二英雄（酒馆）、移动、就近移动、居中镜头、打开英雄装备界面 | `game_act` `move_near` |
-| 魔法 | 冒险法术与战斗法术施放；两阶段法术（传送/牺牲）显式拒绝 | `game_act` `battle_actions` |
-| 战斗 | 攻击（走打/射击）、接近、移动、防御、等待、整回合接管 | `battle_*` `game_act` |
-| 探索 | 黑幕边界 BFS 探索：整层一次只读 probe + 沿边界逐格开雾 | `explore_toward` `path_preview` |
+| 魔法 | 打开魔法行会、购买魔法书、施放冒险或战斗法术。传送与牺牲的两阶段选目标仍待支持 | `game_act` `battle_actions` |
+| 战斗 | 选择合法目标，分步下令或按指定目标连续执行 1–10 轮；读取胜负和双方损失 | `battle_actions` `battle_round` |
+| 单场竞技场 | 按种子生成双方军队和战场，直接进入一场真实 VCMI 战斗 | `tools/battle_sim.py` `session_start(battle_only=…)` |
+| 探索 | 沿战争迷雾的边缘探索，逐步揭开地图 | `explore_toward` `path_preview` |
 | 对话 | 阻塞对话框转 `query` / `answer`，不弹阻塞 UI | `game_events` `game_act` |
 | 界面 | 城镇/酒馆/英雄装备界面（真实窗口）/ 控件树 / 模拟点击 / 关窗（观众可见） | `game_act` `ui_tree` |
-| 证据 | 存档/读档（身份核验）、事件、账本、离屏录像：默认 native libobs，1920×1080/60 + H.264 8Mbps + AAC 44.1k 双声道，900s/1.5GB 分片与故障恢复 | `save_game` `load_game` `recording_*` |
+| 存档与回看 | 保存和读取进度，录制游戏画面与声音，通过事件和操作日志复盘 | `save_game` `load_game` `recording_*` |
 | 记忆 | 玩家/对局/长期记忆（带 revision 的 CAS 写入） | `memory_read` `memory_write` |
 
-> **寻路注意**：客户端寻路把**未揭开的黑幕格**判为 `BLOCKED`（VCMI `PathfinderUtil.h`），
-> 所以 `path_preview` 的 `reachable=false` 只能说明目标不在当前已揭开的连通区域，
-> **不能推断"不可达"**。正常推进卡住时用 `explore_toward` 沿黑幕边界把整条边逐格踩开；
-> 它是卡住时才用的暴力兜底，不是常规寻路。
+> 用 `path_preview` 查看路线。如果前方还被迷雾遮住，就用 `explore_toward` 让英雄先去探路。
 
 ### 安装
 
@@ -62,7 +46,7 @@
 | 组件 | 要求 |
 |---|---|
 | 操作系统 | Windows 10/11 x64 |
-| 原版游戏数据 | 自备正版《英雄无敌 III 完整版 / 死亡阴影》（Steam / GOG 均可） |
+| 原版游戏数据 | 正版《英雄无敌 III 完整版》或《死亡阴影》的游戏数据 |
 | Git | 较新版本 |
 | PowerShell | Windows PowerShell 5.1（启动客户端用）+ PowerShell 7（构建脚本用） |
 | Python | 3.14.x（`pyproject.toml` 要求 >=3.14,<3.15；实测 3.14.2） |
@@ -79,13 +63,13 @@
 #### 1. 获取代码
 
 ```powershell
-git clone <你的仓库地址> auto-heros3
+git clone https://github.com/Passerby-Hans/auto-heros3.git
 cd auto-heros3
 ```
 
 #### 2. 创建 Python 环境
 
-依赖完全由 `pyproject.toml` + `uv.lock` 固定（当前 **52 包**，实测 CPython 3.14.2）：
+使用 CPython 3.14.x（本轮实测 3.14.2）和仓库的 `uv.lock` 安装。OCR 使用 `rapidocr==3.10.0`。
 
 ```powershell
 uv venv --python 3.14 .venv
@@ -170,9 +154,8 @@ vendor\vcmi-src\build\bin\VCMI_lib.dll
 
 > - 首次构建前确认 `vendor\vcmi-src\conan-msvc\conanrun.ps1` 已由 3.3 生成；MCP server 启动客户端时会先
 >   dot-source 它来设置依赖 DLL 的 PATH。
-> - [`tools/bridge_contract.json`](tools/bridge_contract.json) 固定了开发用客户端的 sha256。**你本地重建的 exe
->   哈希必然不同**，启动时会打印一条 WARNING（预期行为）；只要 `protocol` 仍是 2，协议层不受影响。
-> - 修改补丁源码后需要重新构建，并同步更新 `tools/bridge_contract.json`（协议变更必须显式更新，否则会被拒绝启动）。
+> - `tools/bridge_contract.json` 记录了已验证客户端的 SHA-256、桥接协议版本和补丁输入指纹。本地构建的二进制或补丁输入与记录不同时，启动日志会提示重新核验；协议版本不匹配会中止启动。
+> - 修改桥接补丁后请重新构建、验证，再更新契约记录。
 
 #### 4. 导入原版游戏数据
 
@@ -180,7 +163,7 @@ VCMI 自身不含任何原版美术/音效/地图，需要你合法拥有的《�
 
 1. 下载官方 VCMI 1.7.5 Windows 包（[Releases](https://github.com/vcmi/vcmi/releases/tag/1.7.5)，`VCMI-Windows.zip`），
    或使用你已安装的 VCMI。
-2. 运行 `VCMI_launcher.exe`，在启动器里选择从 Heroes III 安装目录**导入数据**，指向你的正版游戏目录（Steam / GOG）。
+2. 在 `VCMI_launcher.exe` 中导入 GOG 离线安装包，或使用已有的完整版或《死亡阴影》安装目录。[VCMI 官方 Windows 导入指南](https://vcmi.eu/players/Installation_Windows/)
 3. 导入完成后，确认默认用户目录里已有数据：
 
 ```text
@@ -247,15 +230,14 @@ DeepSeek Harness（DSH）：在它的 MCP 客户端配置里填同样的 stdio �
 1. `game_status()`：确认当前没有对局。
 2. `session_start(map_name="Maps/Arrogance", difficulty="easy", player_color="red", starting_town="castle")`
    - `map_name` 必须是你的数据目录里存在的地图；`Maps/Arrogance` 是 H3 自带图，导入完整数据后即有。
-   - 高级选项只对新局生效；恢复存档时传 `Saves/agent/<name>` 或 `*.vsgm1` 路径。
+   - 高级选项只对新局生效。恢复已有进度时，优先使用逻辑存档名，例如 `session_start(map_name="Saves/agent/day3")`。当前版本用绝对 `*.vsgm1` 路径启动仍可能超时。
 3. `lease_acquire()`：取得单写者租约（MCP 进程重启后需要重新获取）。
 4. `game_observe()` / `game_brief()`：读取玩家可见局面。
 5. `game_act(action="end_turn")`、`game_act(action="build", args={"town": 0, "id": 8})`、
    `game_act(action="recruit", args={"town": 0, "level": 1, "amount": 12})` 等；每个动作返回 `status` 与证据。
 6. 出现决策点（升级/宝箱/战斗/结算）时先 `game_events()`；对话框用 `game_act(action="answer", args={"value": 0})` 应答。
-7. 战斗：`battle_actions()` 读合法目标 → `battle_round(target=…)` 接管一整轮（`target` 取 `battle_actions()`
-   列出的敌方 stack id），或单步 `game_act`（`battle_attack` / `battle_approach` / `battle_move` / `battle_defend` / `battle_wait` / `battle_start`）；
-   战斗法术见 `battle_actions()` 的 `spells`，用 `game_act(action="battle_cast_spell", …)` 施放。
+7. 战斗时先用 `battle_actions()` 读取合法目标，再调用 `battle_round(target=目标兵团ID, rounds=1)`。每次走一轮，可以根据敌方行动调整决策；连续执行可传 `rounds=1…10`。也可用 `game_act` 单步移动、攻击、防御或施法。
+   - 终局读 `outcome` 和 `battle_result`。最后一次调用可以只收到结算，此时 `orders=[]`；正常败局也可以是 `status="completed"`、`ok=false`。已交付的同一份战果不会在回到地图后再次返回。
 8. 其他动作：`game_act(action="open_hero", args={"hero": 0})` 打开英雄装备界面（保持打开，便于观察/录屏）；
    冒险法术 `game_act(action="cast_spell", args={"hero": 0, "spell": <id>})`。
 9. 卡住时探索：`explore_toward(hero=0, x=…, y=…, z=…, map_w=36, map_h=36)` 沿黑幕边界逐格开雾；
@@ -278,6 +260,16 @@ DeepSeek Harness（DSH）：在它的 MCP 客户端配置里填同样的 stdio �
 > 想用命令行调试也可以：
 > `python -X utf8 tools\vcmi_act.py start --map Maps/Arrogance`，随后 `state` / `do "end_turn"` / `shot` / `stop`。
 
+#### 只跑一场战斗
+
+构建好 VCMI 后，可以跳过冒险地图，用种子固定起始场景。从仓库根目录执行：
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py roll --seed 2
+```
+
+生成的 `var/sim/battle-2.json` 是开局参数。将它读成 JSON 对象，传给 `session_start(map_name="BattleOnly", battle_only=对象)`，再用与整局相同的 MCP 工具指挥。相同种子便于比较起始阵容，战斗过程和结局仍会随指令变化。
+
 ### 工程结构
 
 ```text
@@ -294,55 +286,42 @@ tools/vcmi_overlay_recorder.py  离屏录屏兼容壳（→ src/auto_heros3/reco
 tools/fog_path.py               黑幕边界 BFS 探索器兼容壳（→ src/auto_heros3/exploration/fog_path.py）
 tools/fog_path_live.py          实机黑幕探索演示 CLI
 tools/fog_battle.py             战斗机械执行器（演示/诊断用；正式对局由 LLM 决策）
-tests/offline/                  离线回归套件（46 套 / 1529 断言，统一入口 tools/run_offline_suite.py）
-tests/live/                     隔离 live 套件（11 套；tools/test_*.py 保留兼容入口）
+tools/battle_round_livecheck.py  从 MCP 开战、记录终局并核对退出后的进程
+tests/offline/                  离线测试（tools/run_offline_suite.py）
+tests/live/                     实机测试（tools/run_live_audit.py 顺序执行）
 tools/bridge_contract.json      锁定客户端 sha256 / protocol / 冻结行为
 agent/h3/                       Track A 零售版逆向（历史保留，当前主轨不使用）
 var/                            运行期状态、证据、录像（部分目录不入 git）
 doc/                            工程文档 / HANDOVER / LOG（本地维护，不入 git）
 ```
 
+`tools/field_eval/` 和 `tools/display_probe.py` 是开发用探针，部分脚本写有开发机绝对路径和历史存档名。在其他位置使用前，请先调整脚本中的 `ROOT` 和需要的存档。
+
 ### 验证与测试
 
-- MCP 自检：`.\.venv\Scripts\python.exe -X utf8 tools\mcp_server_v2.py --selftest`
-  （打印能力清单并做一次租约 acquire/release；不会启动游戏）。
-- 离线回归：`tests/offline/` 共 **46 套 / 1529 项断言**，统一入口一次跑完（显式白名单，11 个 live
-  套件默认跳过），输出 `N/N checks passed` 且退出码 0 表示通过（2026-11-10 复核 **1529/1529 PASS**；
-  含 native 录制媒体/停止/故障注入套件）：
+在仓库根目录先运行离线回归。它使用测试白名单，不启动游戏。安装自检另见上文第 5 步。
 
-  ```powershell
-  .\.venv\Scripts\python.exe -X utf8 tools\run_offline_suite.py
-  .\.venv\Scripts\python.exe -X utf8 tests\offline\test_fog_path.py
-  ```
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\run_offline_suite.py
+```
 
-  历史入口 `tools/test_*.py` 保留为兼容壳（转发到 `tests/{offline,live}/`）。
+要复测战斗结算和录像，在已部署 VCMI、ffmpeg 和 legacy 游戏音频的机器上运行：
 
-- 隔离 live 套件（`tests/live/test_*_live_*.py`）会启动离屏客户端做真实链路验证，一次只跑一个，
-  结束后必须停止客户端。
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --rounds 3 --record --recording-backend legacy --display-index default
+```
 
-### 状态与路线图
+这条命令会打开屏外游戏窗口。结束后，按控制台的 `EVIDENCE` 路径找到录像和 `result.json`。其中记录了战果、会话关闭情况和进程检查结果。要试用另一种 legacy 抓窗方式，可以先设置 `$env:AUTO_HEROS3_LEGACY_GDI_BITMAP = 'dib'`。
 
-- 已有：打补丁的 VCMI 1.7.5 客户端（协议 2、已固定哈希）、标准 MCP 工具面（**37 个工具**，
-  含探索 operation/cancel 合同）、
-  英雄/战斗/法术/神器观察、冒险与战斗施法、黑幕边界探索、存档/读档身份核验、事件持久化、
-  离屏录像（默认 native libobs：1080p60 + AAC 44.1k，900s/1.5GB 分片与恢复）、玩家/对局记忆、
-  单写者租约与"诚实状态"合同。
-- 对局结果：
-  - 2026-10-25 辅助测试档 WIN（外部 wiki + 子代理，**不作为公平证据**）；
-  - 2026-10-26 正式候选局 WIN（day 28，固定图、未注入旧局坐标/外部攻略；
-    独立验收结论 `ACCEPT_WITH_DISCLOSURE`）；
-  - **2026-10-28 干净局 WIN**：`Maps/Key to Victory`（Easy / 红 Castle / 随机英雄 / 金币奖励），
-    day 68 胜利，墙钟 **41m27s**；无作弊、无读档、无调试资源、无外部攻略，单 LLM 玩家，
-    **452 条动作来源全为 `llm`**；3 段 1920×1080 全程录像独立审计 **3/3 PASS**。
-    本地证据：`var/recordings/`（三段源视频 + `_meta/` 中的 manifest、三段审计与 WIN 证据）。
-  - 边界：以上胜局均为**固定图**（地图熟悉度已披露），单局 ≠ 跨地图胜率；
-    **盲图 / 多图的正式公平验收仍未完成**。
-- 路线图：
-  1. 盲图 / 多图（未见过的地图）正式公平胜局与验收材料；
-  2. 战斗 AI 改进（集火 / 风筝 / 撤退判断；当前由 LLM 依据 `battle_actions` 决策）；
-  3. 法术与神器：换装/背包操作、两阶段法术（传送/牺牲）目标序列；
-  4. 覆盖更多真实 UI（造船厂、任务窗、魔法行会、市场窗口）；
-  5. 录制收尾：真实游戏内容逐事件 A/V、任意播放器兼容、断电恢复与自动中途 fallback；演示成片与可复现实验。
+更多实机用例由 `tools/run_live_audit.py` 依次运行。批次中的两项原生录像测试预设 SDL 显示索引 2，运行前请核对本机显示配置。
+
+### 路线图
+
+- 让模型尝试陌生地图，改进探索和经营策略。
+- 改进战斗中的集火、拉开距离和撤退决策。
+- 增加换装和背包操作，支持传送、牺牲等需要分两步选目标的法术。
+- 覆盖造船厂、任务对话框和市场等游戏窗口。
+- 完善录制中断后的恢复、音画同步与播放器兼容性，提供可复现的对局示例。
 
 ### 参考项目与致谢
 
@@ -374,7 +353,7 @@ doc/                            工程文档 / HANDOVER / LOG（本地维护，�
   VCMI 1.7.5 的官方预编译依赖包（Qt / SDL2 / Boost / ffmpeg 等）。
 - **[FFmpeg](https://ffmpeg.org/)** — 录像编码。
 
-以下大模型也参与了本项目的开发：GPT-6 astra, GLM 5.3, GLM 5.3 flash, Kimi K3.1 pro, deepseek v4.1flash 1017。
+以下大模型也参与了本项目的开发：GPT-6 astra, GPT-6.2 astra, GLM 5.3, GLM 5.3 flash, Kimi K3.1 pro, deepseek v4.1flash 1017。
 
 > 引用规则：若在代码/工具中使用上述项目的代码、数据或接口，必须在相关源码头与本文注明出处
 > （仓库链接 + 许可证）。
@@ -400,31 +379,9 @@ MCP Python SDK：MIT 等）。
 
 ## English
 
-`auto-heros3` turns [VCMI](https://vcmi.eu/) — the open-source reimplementation of the *Heroes of Might and
-Magic III* engine — into a game that an **LLM agent can play as a real player**:
+`auto-heros3` lets a language model play *Heroes of Might and Magic III* through MCP. On the adventure map, the model sends heroes to explore and collect resources, develops towns and recruits armies. In battle it directs troop movements and attacks and chooses spells for its heroes. The model sees what a player can see, and the VCMI engine checks its orders against the rules of the game. [VCMI engine](https://vcmi.eu/)
 
-- the agent connects through a **standard MCP server** (stdio), reads the **player-visible** state with
-  `game_observe`, and issues **player-legal** actions with `game_act`;
-- every action passes the engine's normal player validation (`CCallback` / `BattleAction`) — **no GM
-  commands, no save editing, no map reveal, no peeking at AI state**;
-- key operations (recruiting units, hiring a tavern hero) **simulate real mouse clicks through the actual
-  game UI**, so a spectator can watch the whole interaction;
-- every action comes with before/after verification and evidence (ledger / events / video), so runs are
-  auditable and replayable.
-
-> Long-term goal: the agent manages, recruits, fights and sieges its way to winning a full scenario on its own.
-> Current status: the patched client and the MCP tool surface are working and end-to-end games have been
-> played. **There are now two unaided wins on the fixed map `Key to Victory` (Easy / red Castle): a
-> formal-candidate run on 2026-10-26 (day 28, acceptance `ACCEPT_WITH_DISCLOSURE`) and a clean run on
-> 2026-10-28 (day 68, 41m27s wall clock; no cheats, no load/save-scumming, no debug resources, no external
-> guides, a single LLM player, all 452 ledger actions from `llm`, 3 independently audited 1080p recording
-> segments).**
-> Disclosure: the fixed map has been played repeatedly (map familiarity disclosed); one game is not a
-> cross-map win rate, and the **blind-map / multi-map formal acceptance is still pending**.
-> Recorder: the default is now our own native **libobs / a3capture / shared_memory** pipeline (default
-> promotion completed 2026-11-09; a real 90-minute VCMI recording was reviewed and accepted 2026-11-10);
-> the explicit `legacy`/`disk` fallback is retained; offline regression **46 suites / 1529 assertions** all
-> pass (re-checked 2026-11-10: 1529/1529).
+You can start on an adventure map or generate two armies and a battlefield from a seed and go straight into combat. To review a key turn, play back the game footage and audio alongside the action log.
 
 ### Features
 
@@ -436,19 +393,16 @@ Magic III* engine — into a game that an **LLM agent can play as a real player*
 | Observe | path preview (engine pathfinder, teleport/embark flags) | `path_preview` |
 | Economy | build, recruit, upgrade, split/merge/transfer stacks, market trade | `game_act` `town_info` `army_info` |
 | Heroes | hire a second hero (tavern), move, move near, center the camera, open the hero screen | `game_act` `move_near` |
-| Magic | adventure and battle spellcasting; two-stage spells (Teleport/Sacrifice) refused explicitly | `game_act` `battle_actions` |
-| Battle | attack (walk-and-attack / shot), approach, move, defend, wait, full-round takeover | `battle_*` `game_act` |
-| Explore | shroud-border BFS exploration: one read-only whole-level probe + reveal tile by tile | `explore_toward` `path_preview` |
+| Magic | Open the mage guild, buy a spellbook and cast adventure or battle spells. Two-stage targeting for Teleport and Sacrifice remains open | `game_act` `battle_actions` |
+| Battle | Select a legal target, issue individual orders or play 1–10 rounds, then read the outcome and casualties | `battle_actions` `battle_round` |
+| Standalone battle | Generate armies and a battlefield from a seed and start a real VCMI battle directly | `tools/battle_sim.py` `session_start(battle_only=…)` |
+| Explore | Scout the edge of the fog of war to reveal more of the map | `explore_toward` `path_preview` |
 | Dialogs | blocking dialogs become `query` / `answer` | `game_events` `game_act` |
 | UI | town/tavern/hero-equipment screens (real windows) / widget tree / simulated clicks / close window (visible to spectators) | `game_act` `ui_tree` |
-| Evidence | save/load (identity-checked), events, ledger, off-screen recording (default native libobs: 1920×1080/60 + H.264 8Mbps + AAC 44.1k stereo, 900s/1.5GB rollover and crash recovery) | `save_game` `load_game` `recording_*` |
+| Saves and recordings | Save and resume a game, record video and audio, and review turns using events and the action log | `save_game` `load_game` `recording_*` |
 | Memory | player / game / long-term memory (CAS writes with revisions) | `memory_read` `memory_write` |
 
-> **Pathfinding caveat**: the client pathfinder treats every **never-revealed shroud tile** as `BLOCKED`
-> (VCMI `PathfinderUtil.h`), so `reachable=false` from `path_preview` only means that the target is not in
-> the currently revealed connected region — it does **not** prove that it is unreachable. When normal
-> progress is stuck, use `explore_toward` to step along the whole shroud border and reveal it; it is a
-> brute-force fallback for being stuck, not the regular pathfinder.
+> Use `path_preview` to check a route. If the way ahead is still covered by fog, send the hero to scout with `explore_toward`.
 
 ### Installation
 
@@ -464,7 +418,7 @@ Magic III* engine — into a game that an **LLM agent can play as a real player*
 | Component | Requirement |
 |---|---|
 | OS | Windows 10/11 x64 |
-| Original game data | A legally owned *Heroes III Complete / Shadow of Death* copy (Steam or GOG) |
+| Original game data | A legally owned copy of *Heroes III Complete* or *Shadow of Death* |
 | Git | any recent version |
 | PowerShell | Windows PowerShell 5.1 (used to start the client) + PowerShell 7 (build script) |
 | Python | 3.14.x (`pyproject.toml` requires >=3.14,<3.15; tested 3.14.2) |
@@ -482,13 +436,13 @@ Magic III* engine — into a game that an **LLM agent can play as a real player*
 #### 1. Get the code
 
 ```powershell
-git clone <your-repo-url> auto-heros3
+git clone https://github.com/Passerby-Hans/auto-heros3.git
 cd auto-heros3
 ```
 
 #### 2. Create the Python environment
 
-Dependencies are fully pinned by `pyproject.toml` + `uv.lock` (**52 packages**, tested with CPython 3.14.2):
+Use CPython 3.14.x (tested on 3.14.2) and install from the repository's `uv.lock`. The OCR dependency is `rapidocr==3.10.0`.
 
 ```powershell
 uv venv --python 3.14 .venv
@@ -504,7 +458,6 @@ uv sync --frozen
 
 > Optional reverse-engineering / manual / OCR tooling is part of the same lock. Keep the frozen
 > environment for reproducibility even if you only need the MCP server.
-- The pins above are the versions tested in development; feel free to relax them.
 
 #### 3. Build the patched VCMI client
 
@@ -580,11 +533,8 @@ vendor\vcmi-src\build\bin\VCMI_lib.dll
 
 > - Make sure `vendor\vcmi-src\conan-msvc\conanrun.ps1` exists (created in 3.3); the MCP server dot-sources
 >   it before starting the client so that dependency DLLs are on `PATH`.
-> - [`tools/bridge_contract.json`](tools/bridge_contract.json) pins the SHA-256 of the development client.
->   **Your locally rebuilt exe will hash differently** and a WARNING is expected on start; as long as
->   `protocol` is still 2, the protocol layer is unaffected.
-> - After changing patch sources, rebuild and update `tools/bridge_contract.json` deliberately; a protocol
->   change must be recorded there or startup is refused.
+> - `tools/bridge_contract.json` records the verified client SHA-256, bridge protocol version and patch input fingerprint. Startup warns when the binary or patch inputs differ and stops on a protocol mismatch.
+> - After changing bridge sources, rebuild and verify the client before updating the contract.
 
 #### 4. Import the original game data
 
@@ -593,8 +543,7 @@ VCMI ships no original art/audio/maps; you need data from a legally owned *Heroe
 1. Download the official VCMI 1.7.5 Windows package
    ([releases](https://github.com/vcmi/vcmi/releases/tag/1.7.5), `VCMI-Windows.zip`), or use an existing
    VCMI installation.
-2. Run `VCMI_launcher.exe` and use its **import data** wizard, pointing it at your legal game install
-   (Steam/GOG).
+2. In `VCMI_launcher.exe`, import the GOG offline installer or use an existing installation of *Complete* or *Shadow of Death*. [VCMI’s Windows installation guide](https://vcmi.eu/players/Installation_Windows/)
 3. Verify the default user directory now contains the data:
 
 ```text
@@ -661,7 +610,7 @@ In your MCP client:
 1. `game_status()` — confirm no game is running.
 2. `session_start(map_name="Maps/Arrogance", difficulty="easy", player_color="red", starting_town="castle")`
    - `map_name` must be a map present in your data directory; `Maps/Arrogance` ships with H3 Complete.
-   - Advanced options only apply to a new scenario; to resume, pass `Saves/agent/<name>` or a `*.vsgm1` path.
+   - Advanced options apply to a new scenario. To resume, use a logical slot such as `session_start(map_name="Saves/agent/day3")`. Starting from an absolute `*.vsgm1` path can still time out.
 3. `lease_acquire()` — take the single-writer lease (re-acquire after an MCP process restart).
 4. `game_observe()` / `game_brief()` — read the player-visible state.
 5. `game_act(action="end_turn")`, `game_act(action="build", args={"town": 0, "id": 8})`,
@@ -669,11 +618,8 @@ In your MCP client:
    `status` and evidence.
 6. On decision points (level-up/chest/battle/game-over) call `game_events()` first; answer dialogs with
    `game_act(action="answer", args={"value": 0})`.
-7. Battle: `battle_actions()` lists legal targets → `battle_round(target=…)` leads a full round (`target` is
-   one of the enemy stack ids returned by `battle_actions()`), or step one action at a time with `game_act`
-   (`battle_attack` / `battle_approach` / `battle_move` / `battle_defend` / `battle_wait` / `battle_start`);
-   battle spells are listed under `battle_actions()["spells"]` and cast with
-   `game_act(action="battle_cast_spell", …)`.
+7. Use `battle_actions()` to inspect legal targets and pass the chosen stack ID to `battle_round(target=stack_id, rounds=1)`. One round per call leaves room to react to the enemy. You can batch 1–10 rounds or use `game_act` to move, attack, defend or cast a spell individually.
+   - Read `outcome` and `battle_result` for the final result. A call that receives only the result can return `orders=[]`. A normal defeat can return `status="completed"` with `ok=false`. Once `battle_round` delivers a result, later polls on the adventure map omit it.
 8. Other actions: `game_act(action="open_hero", args={"hero": 0})` opens the hero screen (left open for
    observation/recording); adventure spells: `game_act(action="cast_spell", args={"hero": 0, "spell": <id>})`.
 9. When stuck: `explore_toward(hero=0, x=…, y=…, z=…, map_w=36, map_h=36)` walks the shroud border and
@@ -700,6 +646,16 @@ In your MCP client:
 > it never steals your mouse or focus. For command-line debugging you can also use:
 > `python -X utf8 tools\vcmi_act.py start --map Maps/Arrogance`, then `state` / `do "end_turn"` / `shot` / `stop`.
 
+#### Play a standalone battle
+
+After building VCMI, you can start directly on a battlefield. Generate the starting scenario from the repository root:
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py roll --seed 2
+```
+
+Read `var/sim/battle-2.json` as a JSON object and pass it to `session_start(map_name="BattleOnly", battle_only=scenario)`. The regular battle tools then control the game. Reusing a seed gives you the same initial setup. Subsequent orders can change how the battle plays out.
+
 ### Repository layout
 
 ```text
@@ -716,59 +672,42 @@ tools/vcmi_overlay_recorder.py  off-screen recorder compatibility shim (→ src/
 tools/fog_path.py               shroud-border BFS explorer compatibility shim (→ src/auto_heros3/exploration/fog_path.py)
 tools/fog_path_live.py          live shroud-exploration demo CLI
 tools/fog_battle.py             mechanical battle executor (demo/diagnostics; real games are LLM-decided)
-tests/offline/                  offline regression suites (46 suites / 1529 assertions; unified entry tools/run_offline_suite.py)
-tests/live/                     isolated live suites (11; tools/test_*.py kept as compatibility entries)
+tools/battle_round_livecheck.py  start a battle via MCP, record the result and check for leftover processes
+tests/offline/                  offline regression suites (tools/run_offline_suite.py)
+tests/live/                     live suites (tools/run_live_audit.py runs them serially)
 tools/bridge_contract.json      pinned client sha256 / protocol / frozen behaviour
 agent/h3/                       Track A retail-binary reverse engineering (kept for reference; unused by the main track)
 var/                            runtime state, evidence, recordings (parts excluded from git)
 doc/                            engineering docs / handover / log (kept locally, not in git)
 ```
 
+`tools/field_eval/` and `tools/display_probe.py` are development probes. Some use the developer’s checkout path and historical saves. Adjust `ROOT` and supply the relevant saves when running them elsewhere.
+
 ### Verification and tests
 
-- MCP self-test: `.\.venv\Scripts\python.exe -X utf8 tools\mcp_server_v2.py --selftest`
-  (prints the capability list and does one lease acquire/release; it does not start the game).
-- Offline regression: **46 suites / 1529 assertions** under `tests/offline/`, run through the explicit
-  whitelist entry (11 live suites are skipped by default); it prints `N/N checks passed` and exits 0 on
-  success (re-checked 2026-11-10: **1529/1529 PASS**, including the native recorder media/stop/fault
-  injection suites):
+Run the offline suite from the repository root. It uses an explicit list of tests and keeps the game client closed. For the MCP installation self-test, see step 5 above.
 
-  ```powershell
-  .\.venv\Scripts\python.exe -X utf8 tools\run_offline_suite.py
-  .\.venv\Scripts\python.exe -X utf8 tests\offline\test_fog_path.py
-  ```
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\run_offline_suite.py
+```
 
-  The historical `tools/test_*.py` entries remain as compatibility shims forwarding to
-  `tests/{offline,live}/`.
+To check battle results and recording on a machine with VCMI, ffmpeg and legacy game audio installed, run:
 
-- Isolated live suites (`tests/live/test_*_live_*.py`) start the off-screen client for real end-to-end checks; run one
-  at a time and always stop the client afterwards.
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --rounds 3 --record --recording-backend legacy --display-index default
+```
 
-### Status and roadmap
+The command starts an off-screen game window. When it finishes, follow the `EVIDENCE` path to the recording and `result.json`, which contains the battle result, session shutdown details and process check. To try the alternative legacy capture mode, set `$env:AUTO_HEROS3_LEGACY_GDI_BITMAP = 'dib'` before running the command.
 
-- Available now: a patched VCMI 1.7.5 client (protocol 2, pinned hash), a standard MCP tool surface
-  (**37 tools**, including the explore operation/cancel contract), hero/battle/spell/artifact observation,
-  adventure and battle spellcasting, shroud-border exploration, identity-checked save/load, persisted
-  events, off-screen recording (default native libobs: 1080p60 + AAC 44.1k, 900s/1.5GB rollover and
-  recovery), player/game memory, single-writer lease and an honest status contract.
-- Game results:
-  - 2026-10-25 an *assisted* test-slot win (external map wiki + a sub-agent; **not** fair-play evidence);
-  - 2026-10-26 a formal-candidate WIN (day 28, fixed map, no old-coordinate/external-guide injection;
-    acceptance verdict `ACCEPT_WITH_DISCLOSURE`);
-  - **2026-10-28 clean-game WIN**: `Maps/Key to Victory` (Easy / red Castle / random hero / gold bonus),
-    victory on day 68, wall clock **41m27s**; no cheats, no load/save-scumming, no debug resources, no
-    external guides, a single LLM player; **all 452 ledger actions from `llm`**; 3 full 1920×1080 recording
-    segments independently audited **3/3 PASS**. Local evidence: `var/recordings/` (the three source
-    videos plus the `_meta/` manifest, segment audit and WIN evidence).
-  - Boundary: all those wins are **fixed-map** games (map familiarity disclosed); one game is not a
-    cross-map win rate, and the **blind-map / multi-map fair-play acceptance is still pending**.
-- Roadmap:
-  1. blind-map / multi-map (unseen maps) fair-play win and acceptance material;
-  2. better battle AI (focus fire / kiting / retreat decisions; currently the LLM decides from `battle_actions`);
-  3. spells and artifacts: equipment/backpack actions and two-stage spell (Teleport/Sacrifice) target sequences;
-  4. more real UI coverage (shipyard, quest windows, mage guild, market window);
-  5. recording wrap-up: per-event A/V on real game content, arbitrary-player compatibility, power-loss
-     recovery and automatic mid-run fallback; demo videos and reproducible experiments.
+For more live tests, `tools/run_live_audit.py` runs the suites in sequence. Two native recording tests in that batch use SDL display index 2, so check the local display configuration first.
+
+### Roadmap
+
+- Play unfamiliar maps and improve exploration and town management.
+- Improve focus fire, kiting and retreat decisions in battle.
+- Add equipment and backpack actions, and support two-stage targeting for Teleport and Sacrifice.
+- Support more game windows, including the shipyard, quest dialogs and market.
+- Improve recording recovery, audio/video sync and player compatibility, and publish reproducible example games.
 
 ### References and acknowledgements
 
@@ -801,7 +740,7 @@ This project was designed and implemented with reference to (and use of) the fol
   prebuilt dependencies for VCMI 1.7.5 (Qt / SDL2 / Boost / ffmpeg, …).
 - **[FFmpeg](https://ffmpeg.org/)** — video encoding.
 
-The following large language models also took part in the development: GPT-6 astra, GLM 5.3, GLM 5.3 flash, Kimi K3.1 pro, deepseek v4.1flash 1017.
+The following large language models also took part in the development: GPT-6 astra, GPT-6.2 astra, GLM 5.3, GLM 5.3 flash, Kimi K3.1 pro, deepseek v4.1flash 1017.
 
 > Attribution rule: whenever code, data or interfaces from these projects are used, the source file headers
 > and this document must state the origin (repository link + license).

@@ -36,7 +36,9 @@ def worker(mode, path, ready=None):
                 time.sleep(0.01)
         with recording_lock_guard(path):
             if mode == 'hold':
-                ready.write_text(str(os.getpid()), encoding='utf-8')
+                pending = ready.with_suffix('.tmp')
+                pending.write_text(str(os.getpid()), encoding='utf-8')
+                pending.replace(ready)
                 sys.stdin.read(1)
             elif mode == 'claim':
                 previous = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}

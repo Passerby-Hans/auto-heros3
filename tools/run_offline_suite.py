@@ -73,6 +73,7 @@ OFFLINE_SUITES: tuple[str, ...] = (
     "test_w4_hero_observation.py",
     "test_w4_recovery_surface.py",
     "test_w6_evidence.py",
+    "test_trust_audit_fixes.py",
     "test_b0_guards.py",
     "test_reliability_fixes.py",
     "test_explore_contract.py",

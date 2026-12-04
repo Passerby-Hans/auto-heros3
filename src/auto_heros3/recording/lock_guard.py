@@ -21,8 +21,8 @@ class RecordingLockBusy(RuntimeError):
 
 
 @contextmanager
-def recording_lock_guard(path: Path):
-    """Exclusively guard all ownership-file reads/deletes/writes, without waiting.
+def recording_lock_guard(path: Path, *, wait: bool = False):
+    """Exclusively guard all ownership-file reads/deletes/writes. By default acquisition is nonblocking.
 
     ``path`` is the recording JSON lock path, not the guard path. Its parent
     must already exist. The guard file is retained even after errors or crashes;
@@ -46,10 +46,11 @@ def recording_lock_guard(path: Path):
             handle.seek(0)
             if os.name == 'nt':
                 import msvcrt
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                mode = msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK
+                msvcrt.locking(handle.fileno(), mode, 1)
             else:
                 import fcntl
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except OSError as exc:
             raise RecordingLockBusy(guard_path, str(exc)) from exc
         try:

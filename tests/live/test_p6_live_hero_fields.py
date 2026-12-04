@@ -141,6 +141,18 @@ def wait_ready(timeout: float = 120.0) -> dict:
     return state
 
 
+def wait_for_adventure_turn(timeout: float = 60.0) -> dict:
+    """Adventure-map actions are only legal during the human player's turn (making_turn)."""
+    deadline = time.time() + timeout
+    state: dict = {}
+    while time.time() < deadline:
+        state = state_now()
+        if state.get('in_game') and state.get('making_turn'):
+            return state
+        time.sleep(0.5)
+    return state
+
+
 def wait_day_after(previous_day, timeout: float = 90.0) -> dict:
     deadline = time.time() + timeout
     state: dict = {}
@@ -157,15 +169,23 @@ def main() -> int:
     started = False
     health: dict = {}
     try:
+        # P6L-2a asserts the spellbook artifact is projected; VCMI gives starting spellbooks only
+        # to caster classes and half of Castle is knights. Every Tower hero is a caster, so keep
+        # starting_hero random (W0 random/-2 equivalence) but make the field assertion meaningful.
         start = M.session_start('Maps/Key to Victory', difficulty='easy', player_color='red',
-                                starting_town='castle', starting_hero='random',
+                                starting_town='tower', starting_hero='random',
                                 starting_bonus='random')
         started = bool(start.get('ok'))
         config = start.get('config') or {}
         check('P6L-1 start ok + explicit config recorded', started and config.get('config_match') is True,
               str(start.get('error') or config.get('config_match')))
-        M.lease_acquire()
+        lease = M.lease_acquire()
+        check('P6L-1e lease acquired for this state dir', lease.get('ok') is True,
+              str(lease.get('error')))
         st = wait_ready()
+        st = wait_for_adventure_turn()
+        check('P6L-1d the human adventure turn is ready',
+              bool(st.get('making_turn')), f"making_turn={st.get('making_turn')}")
         day = (st.get('date') or {}).get('day')
         check('P6L-1b in_game with a day', bool(day), f'day={day}')
 
@@ -248,7 +268,7 @@ def main() -> int:
         st2 = wait_day_after(day)
         day2 = (st2.get('date') or {}).get('day')
         check('P6L-5 end_turn accepted and the day advanced', day2 is not None and day2 != day,
-              f'{day}->{day2} status={end.get("status")}')
+              f'{day}->{day2} status={end.get("status")} err={end.get("error")}')
         brief2 = M.game_brief()
         last = brief2.get('last_action') or {}
         check('P6L-5b recovery surface works on the rebuilt bridge ledger',
@@ -258,7 +278,10 @@ def main() -> int:
               and (brief2.get('recent_actions') or [])[:1] == [last],
               str(last))
 
-        rec = M.recording_start(fps=15, height=768)
+        # The T8/T9 legacy sidecars (segment/health/identity) are asserted below; the native
+        # default returns a different result shape and is covered by the native_* live suites.
+        # This suite therefore exercises the documented legacy fallback (session audio=disk).
+        rec = M.recording_start(backend='legacy')
         check('P6L-6 recording started', rec.get('ok') is True, str(rec.get('error')))
         time.sleep(1.4)
         rec_stop = M.recording_stop()

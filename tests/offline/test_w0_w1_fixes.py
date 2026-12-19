@@ -20,6 +20,7 @@ from __future__ import annotations
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
@@ -86,6 +87,31 @@ def test_w0_invalid_start_option() -> None:
               str(res.get('option_errors')))
         check('W0-1c no start_options.txt was left behind', not option_file.exists(),
               str(option_file))
+
+
+def test_battle_only_seats() -> None:
+    from auto_heros3.battle_sim import roll_scenario
+
+    scenario = roll_scenario(2, mirror=True)['scenario']
+    with Env() as env, patch.object(M, 'VcmiAgent', FakeSessionAgent):
+        FakeSessionAgent.started = 0
+        bad = M.session_start(battle_only=scenario, player_color='green')
+        check('BattleOnly invalid color rejected before writing files',
+              bad.get('sent') is False and FakeSessionAgent.started == 0
+              and not (env.root / 'state' / 'battle_only.json').exists())
+        with patch.object(FakeSessionAgent, 'wait_in_game', return_value={'player': 1}):
+            blue = M.session_start(battle_only=scenario, player_color='blue')
+            check('BattleOnly defender uses player 1',
+                  blue.get('ok') and blue.get('battle_side') == 1
+                  and (env.root / 'state' / 'start_options.txt').read_text() == 'player=1\n',
+                  str(blue.get('error')))
+            with patch.object(FakeSessionAgent, 'stop', create=True,
+                              return_value={'killed': True}) as stop:
+                mismatch = M.session_start(battle_only=scenario)
+                check('BattleOnly default red rejects a mismatched blue client and stops it',
+                      not mismatch.get('ok') and mismatch.get('client_stopped')
+                      and stop.call_count == 1
+                      and (env.root / 'state' / 'start_options.txt').read_text() == 'player=0\n')
 
 
 def test_w0_valid_start_options() -> None:
@@ -250,6 +276,7 @@ def test_bridge_source_guards() -> None:
 def main() -> int:
     test_w0_invalid_start_option()
     test_w0_valid_start_options()
+    test_battle_only_seats()
     test_no_before_state_does_not_send()
     test_battle_round_after_state_unknown()
     test_recruit_explicit_creature()

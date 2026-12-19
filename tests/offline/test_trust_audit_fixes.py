@@ -85,13 +85,103 @@ def _new_agent(state_dir: Path, battle_only: dict | None = None) -> A.VcmiAgent:
     return A.VcmiAgent(str(state_dir), log=False, battle_only=battle_only)
 
 
+def test_battle_only_launch_guards() -> None:
+    army = [{'type': 'mod:unit', 'amount': 1}, {}, {'amount': -1}]
+    attacker = {'selectedHero': 'mod:hero', 'selectedArmy': army}
+    guard = {'selectedArmy': army}
+    siege = {'slots': [attacker, guard], 'selectedTown': 'core:castle'}
+    with Env() as env, patch.object(M, 'VcmiAgent') as ctor:
+        assert M._dir() == env.root / 'state'
+        old = M._dir() / 'battle_only.json'
+        old.write_bytes(b'previous')
+        invalid = [None, {}, {'slots': [attacker]}, {'slots': [attacker, None]},
+                   {'slots': [attacker, guard]}]
+        for bad_army in ([], [{}], army * 3, [None], [{'amount': 2}],
+                         [{'type': 'mod:unit', 'amount': True}]):
+            invalid.append(dict(siege, slots=[attacker, {'selectedArmy': bad_army}]))
+        with patch.object(M, '_archive_segment_before_start') as archive:
+            replies = [M.session_start('BattleOnly', battle_only=value) for value in invalid]
+        check('BattleOnly refuses missing or malformed armies before changing any run',
+              all(r.get('status') == 'rejected' and r.get('sent') is False for r in replies)
+              and not ctor.called and not archive.called and old.read_bytes() == b'previous')
+
+        client = ctor.return_value
+        client.start.return_value = True
+        client.wait_in_game.side_effect = TimeoutError('no live battle')
+        client.stop.return_value = {'killed': True}
+        result = M.session_start('BattleOnly', battle_only=siege)
+        check('BattleOnly accepts a modded attacker and a town guard without a hero, '
+              'then stops the client on a failed wait',
+              not result.get('ok') and 'no live battle' in result.get('error', '')
+              and result.get('client_stopped') and client.stop.call_count == 1, str(result))
+        client.stop.side_effect = RuntimeError('cannot restore settings')
+        result = M.session_start('BattleOnly', battle_only=siege)
+        check('A cleanup error preserves the original launch failure',
+              not result.get('ok') and 'no live battle' in result.get('error', '')
+              and 'cannot restore settings' in result.get('cleanup_error', ''))
+        client.stop.reset_mock()
+        client.start.side_effect = RuntimeError('client already in use')
+        result = M.session_start('BattleOnly', battle_only=siege)
+        check('A refused launch never stops the pre-existing client',
+              not result.get('ok') and not client.stop.called)
+
+        pending = env.root / 'pending'
+        for name in ('BattleOnly', 'Maps/BattleOnly'):
+            direct = A.VcmiAgent(pending, map_name=name, log=False)
+            with patch.object(direct, 'contract_status', side_effect=AssertionError):
+                try:
+                    direct.start()
+                except ValueError:
+                    check(f'Direct {name} refuses a missing setup before any write',
+                          not pending.exists())
+                else:
+                    check(f'Direct {name} refuses a missing setup', False)
+
+
+def test_offscreen_window_ownership() -> None:
+    import auto_heros3.runtime as runtime
+
+    with tempfile.TemporaryDirectory() as tmp:
+        agent = _new_agent(Path(tmp))
+        agent.hwnd = 42
+        other_window = SimpleNamespace(window_process_id=lambda _: 999)
+        with patch.object(runtime, 'vcmi_shot', other_window, create=True), \
+                patch('ctypes.WinDLL', create=True) as windows_api:
+            try:
+                agent._place_window(321)
+            except A.BridgeError:
+                check('Initial placement rejects a recycled HWND before touching the desktop',
+                      not windows_api.called)
+            else:
+                check('Initial placement rejects a recycled HWND', False)
+
+        for alive, pid in [(False, 321), (True, 999), (True, 321)]:
+            agent = _new_agent(Path(tmp))
+            agent.hwnd = 42
+            session = SimpleNamespace(client_pid=321, alive=lambda: alive)
+            windows = SimpleNamespace(window_process_id=lambda hwnd: pid)
+            with patch.object(runtime, 'vcmi_shot', windows, create=True), \
+                    patch.object(agent, 'window_is_offscreen', return_value=False), \
+                    patch.object(agent, '_place_offscreen') as move, \
+                    patch.object(agent._stop_watch, 'wait',
+                                 side_effect=lambda _: agent._stop_watch.set()) as wait:
+                agent._offscreen_watchdog(session)
+            if alive and pid == session.client_pid:
+                check('Watchdog keeps only the live client off-screen',
+                      move.call_count == 1 and move.call_args.args == (321,) and wait.called)
+            else:
+                check(f'Watchdog exits immediately on lost ownership (alive={alive}, pid={pid})',
+                      not move.called and not wait.called)
+
+
 def test_config_restore_ownership() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         state_dir = root / 'state'
         settings = root / 'settings.json'
         persistent = root / 'persistentStorage.json'
-        original_settings = b'{"general": {"music": 0, "sound": 0}}\n'
+        original_settings = (b'{"general": {"music": 0, "sound": 0}, '
+                             b'"video": {"displayIndex": 2, "fullscreen": true}}\n')
         original_persistent = b'{"keep": 1}\n'
         settings.write_bytes(original_settings)
         persistent.write_bytes(original_persistent)
@@ -102,6 +192,9 @@ def test_config_restore_ownership() -> None:
             started = _new_agent(state_dir, battle_only={'slots': []})
             started._patch_video_settings()
             started._patch_battle_settings()
+            video = json.loads(settings.read_bytes())['video']
+            check('Off-screen launch ignores an absent desktop display and fullscreen preference',
+                  video['displayIndex'] == 0 and video['fullscreen'] is False)
             check('A1 patched settings are a temporary change',
                   settings.read_bytes() != original_settings
                   and persistent.read_bytes() != original_persistent)
@@ -1309,6 +1402,8 @@ def test_live_process_ownership() -> None:
 
 
 def main() -> int:
+    test_battle_only_launch_guards()
+    test_offscreen_window_ownership()
     test_config_restore_ownership()
     test_cross_process_restore_and_corrupt_backup()
     test_overlapping_restore_keeps_newer_edit()

@@ -235,6 +235,34 @@ def patch_battle_only_tactical() -> None:
                '\t\t|| (GAME->map().getMap()->battleOnly && !battleOnlyTactical);',
                'battle-only tactical opt-in')
 
+    # Native BattleOnly starts immediately after setMapInfo. Select the only human slot
+    # before serializing the map, without swapping hero objects or changing initiative.
+    lobby = TARGET / 'client' / 'lobby'
+    if patch_text(lobby / 'BattleOnlyModeTab.h',
+                  'void startBattle();',
+                  'void startBattle(bool playAsDefender = false);',
+                  'optional defender seat'):
+        # A cached MSVC build can miss this header dependency with localized
+        # /showIncludes output and link CLobbyScreen against the old signature.
+        (lobby / 'CLobbyScreen.cpp').touch(exist_ok=True)
+    patch_text(lobby / 'BattleOnlyModeTab.cpp',
+               'void BattleOnlyModeTab::startBattle()',
+               'void BattleOnlyModeTab::startBattle(bool playAsDefender)',
+               'battle-only seat parameter')
+    patch_text(lobby / 'BattleOnlyModeTab.cpp',
+               '\tmap->players[1] = map->players[0];',
+               '\tmap->players[1] = map->players[0];\n'
+               '\tif(playAsDefender)\n'
+               '\t\tmap->players[0].canHumanPlay = false;',
+               'battle-only blue seat')
+    # The same stack can be activated again for morale. A stack ID alone is
+    # therefore insufficient to distinguish a late order from a new turn.
+    patch_text(TARGET / 'client' / 'battle' / 'BattleInterface.cpp',
+               '\tactionsController->activateStack();',
+               '\tactionsController->activateStack();\n'
+               '\tAgentBridge::noteStackActivation();',
+               'hotseat activation number')
+
 
 def patch_debug_cheat() -> None:
     """Debug-only development cheat channel (documented in doc/DECISIONS.md D-011).
@@ -941,6 +969,9 @@ def patch_battle_result_capture() -> None:
                '\t\t\tattackerLosses, defenderLosses);\n'
                '\t}\n',
                'battle result capture')
+    tail = '\t\t\tattackerLosses, defenderLosses);\n\t}\n'
+    patch_text(cpp, tail, tail + '\tAgentBridge::writeBattleCasualties(br);\n',
+               'record creature casualties from result window')
     # The result window is modal; the frame tick already presses OK (autoDismissBattleResults).
 
 

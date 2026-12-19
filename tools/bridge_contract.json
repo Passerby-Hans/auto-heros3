@@ -3,10 +3,10 @@
  "purpose": "Pinned VCMI agent client (bridge protocol v2). The MCP/agent layer is expected to adapt to this binary, not the other way around.",
  "client": {
   "exe": "vendor/vcmi-src/build/bin/VCMI_client.exe",
-  "sha256": "bbef024f5c5ed9286ffe7cfe9ba78cdbb15a8ee4991944036bf1a540b3a93808",
-  "built_at": "2026-12-03 20:38:56",
-  "built_from_commit": "c558d86",
-  "build_inputs_sha256": "8adb5c36dd89f63f5bcff2fe3141cbbfff40f102a2fc4b6285b7abbe1ce41725",
+  "sha256": "ae76977e2e3db3efa84c7982d424b58295e6fad1595ebba7c674cd1a66db681a",
+  "built_at": "2026-12-19 21:29:46",
+  "built_from_commit": "24191e9",
+  "build_inputs_sha256": "2aa07108cfe908943836dca8c486632b1b4a18bf774397410013aded389b1bbd",
   "build_inputs": [
    "platform/vcmi-patch/client/AgentBridge.cpp",
    "platform/vcmi-patch/client/AgentBridge.h",
@@ -15,6 +15,9 @@
   "protocol": 2
  },
  "frozen_behaviour": [
+  "BattleOnly: hotseat=1 assigns both players locally. duel <seat> <activation> <stack> <battle command> requires the current human side and active stack.",
+  "BattleOnly: start_options.txt player=0 selects the attacker (default), player=1 selects the defender. The original scenario slots retain their order.",
+  "battle_actions [spell_id]: optional engine target preview, ally/enemy coverage and unit receptivity; preview is advisory and submitted casts use normal game rules; battle_casualties.json records timestamped per-creature counts and base AI value from the result window.",
   "state.json: protocol=2, session_id, cmd_seq, ts_wall, in_game, making_turn, date/resources/heroes/towns/objects/query/battle",
   "town/objects JSON: heavy refresh every 2s while allowed; cache miss is read once; load/new-game invalidate caches; the cached town body carries no index - the current town-list index is re-emitted on every tick, so a town-order change can never leak a stale index (non-heavy cache hit included)",
   "results.log: every line produced while a command is executing carries that command's seq=<n> prefix; OK means accepted, not applied. Multi-line replies are normal (e.g. recruit_ui_open then recruit_ui_bought) and asynchronous steps keep the seq of the command that requested them",

@@ -74,6 +74,7 @@
 #include "../lib/filesystem/ResourcePath.h"
 #include "../lib/mapping/CMapInfo.h"
 #include "../lib/networkPacks/PacksForLobby.h"
+#include "../lib/networkPacks/PacksForClientBattle.h"
 
 #include <atomic>
 #include <chrono>
@@ -117,6 +118,8 @@ std::shared_ptr<CMapInfo> startMapInfo;
 // <bridgeDir>/battle_only.json (VCMI's lobby "battle only" tab format) and starts the single
 // battle described there.  The map generates itself; no scenario file is needed.
 bool startBattleOnlyMode = false;
+bool battleHotseat = false;
+std::atomic<uint64_t> battleActivation{0};
 int startTicks = 0;
 
 // main-thread heartbeat: lets the external agent tell "no dispatch happened"
@@ -290,6 +293,10 @@ CPlayerInterface * localPlayerInterface()
 	CClient * client = GAME->server().client.get();
 	if (!client)
 		return nullptr;
+	// In hotseat, battle actions must use the callback of the current side.
+	// The adventure-map interface stays unchanged for duplicated network events.
+	if (battleHotseat && CPlayerInterface::battleInt)
+		return CPlayerInterface::battleInt->getCurrentPlayerInterface();
 	for (auto & entry : client->playerint)
 	{
 		if (auto * pi = dynamic_cast<CPlayerInterface *>(entry.second.get()))
@@ -1310,6 +1317,11 @@ std::string battleJson()
 		return "\"battle\":{\"active\":false}";
 
 	std::string s = "\"battle\":{\"active\":true";
+	if (battleHotseat)
+	{
+		s += ",\"activation\":" + std::to_string(battleActivation.load());
+		s += ",\"ready\":" + std::string(battleInt->makingTurn() ? "true" : "false");
+	}
 	auto battle = battleInt->getBattle();
 	if (battle)
 	{
@@ -2382,7 +2394,58 @@ void doBattleApproach(std::istringstream & in)
 // On-demand legal-action dump for the active stack (read-only; writes battle_actions.json).
 // Uses the same legality queries as the player UI so the caller can choose between melee,
 // walk-and-attack, shooting and an explicit approach without guessing.
-void doBattleActions()
+// Match the battle UI's spell targeting. Coverage is prospective and excludes
+// unreceptive stacks; it cannot predict resistance rolls or exact casualties.
+std::string spellPreview(const BattleCtx & ctx, const CGHeroInstance * hero,
+	const CSpell * spell, const std::string & kind)
+{
+	spells::BattleCast cast(ctx.battle.get(), hero, spells::Mode::HERO, spell);
+	auto mechanics = spell->battleMechanics(&cast);
+	std::string rows = "[";
+	auto add = [&](const BattleHex & hex, const CStack * stack)
+	{
+		spells::Target aim;
+		aim.emplace_back(hex);
+		const bool legal = mechanics->canBeCastAt(aim);
+		// Include rejected unit options so the caller can see a specific immunity.
+		if (!legal && !stack)
+			return;
+		if (rows.size() > 1) rows += ",";
+		rows += "{\"hex\":" + hexPairJson(hex) + ",\"legal\":" + (legal ? "true" : "false");
+		if (stack)
+			rows += ",\"unit\":" + std::to_string(stack->unitId()) + ",\"receptive\":"
+				+ (mechanics->isReceptive(stack) ? "true" : "false");
+		rows += ",\"affected\":[";
+		bool first = true;
+		if (legal)
+			for (const auto * affected : mechanics->getAffectedStacks(aim))
+			{
+				if (!affected) continue;
+				if (!first) rows += ",";
+				first = false;
+				rows += std::to_string(affected->unitId());
+			}
+		rows += "]}";
+	};
+	if (kind == "unit")
+	{
+		for (const auto * stack : ctx.battle->battleGetStacks())
+			if (stack && stack->alive()) add(stack->getPosition(), stack);
+	}
+	else if (kind == "hex")
+	{
+		for (int i = 0; i < GameConstants::BFIELD_SIZE; ++i)
+		{
+			BattleHex hex(i);
+			if (hex.isAvailable()) add(hex, nullptr);
+		}
+	}
+	else if (kind == "none")
+		add(BattleHex::INVALID, nullptr);
+	return rows + "]";
+}
+
+void doBattleActions(int previewSpell = -1)
 {
 	BattleCtx ctx;
 	if (!ctx.acquire())
@@ -2497,6 +2560,12 @@ void doBattleActions()
 				reason = "target_type_unsupported";
 			else if (cost > hero->mana)
 				reason = "not_enough_mana";
+			if (reason.empty() && spellID.getNum() == previewSpell)
+			{
+				spells::detail::ProblemImpl problem;
+				if (!spell->canBeCast(problem, ctx.battle.get(), spells::Mode::HERO, hero))
+					reason = "spell_cannot_be_cast";
+			}
 			if (!firstSpell) s += ",";
 			firstSpell = false;
 			s += "{\"id\":" + std::to_string(spellID.getNum());
@@ -2505,6 +2574,8 @@ void doBattleActions()
 			s += ",\"can_cast\":" + std::string(reason.empty() ? "true" : "false");
 			s += ",\"reason\":" + q(reason);
 			s += ",\"target_kind\":" + q(targetKind);
+			if (spellID.getNum() == previewSpell && reason.empty())
+				s += ",\"options\":" + spellPreview(ctx, hero, spell, targetKind);
 			if (twoStage)
 				s += ",\"two_stage\":true";       // F2/P2: additive, only for Teleport/Sacrifice
 			s += "}";
@@ -3822,6 +3893,30 @@ void executeCommandLine(const std::string & line)
 	std::istringstream in(line);
 	std::string op;
 	in >> op;
+	if (battleHotseat)
+	{
+		// Recheck the seat and activation on the GUI thread, immediately before
+		// using the native callback. No raw battle order can bypass the envelope.
+		int seat = -1, stack = -1;
+		uint64_t activation = 0;
+		BattleCtx ctx;
+		if (op != "duel" || !(in >> seat >> activation >> stack >> op)
+			|| (op != "battle_actions" && op != "battle_move" && op != "battle_attack"
+				&& op != "battle_approach" && op != "battle_wait" && op != "battle_defend"
+				&& op != "battle_cast_spell"))
+		{
+			appendResult("ERR duel_order_required");
+			return;
+		}
+		if (!ctx.acquire() || !ctx.mine || !ctx.battleInt->makingTurn()
+			|| activation == 0 || activation != battleActivation.load()
+			|| seat != static_cast<int>(ctx.battle->battleGetMySide())
+			|| stack != ctx.active->unitId())
+		{
+			appendResult("ERR duel_turn_changed");
+			return;
+		}
+	}
 	// Diagnostics are read-only: they must never advance a queued UI transaction (the delayed
 	// recruitment BUY) or close an information window the caller may still be inspecting.
 	const bool readOnly = (op == "ui_tree" || op == "probe" || op == "reachable"
@@ -3856,7 +3951,12 @@ void executeCommandLine(const std::string & line)
 	else if (op == "battle_attack") doBattleAttack(in);
 	else if (op == "battle_approach") doBattleApproach(in);
 	else if (op == "battle_cast_spell") doBattleCastSpell(in);
-	else if (op == "battle_actions") doBattleActions();
+	else if (op == "battle_actions")
+	{
+		int previewSpell = -1;
+		in >> previewSpell;
+		doBattleActions(previewSpell);
+	}
 	else if (op == "battle_defend") doBattleDefend();
 	else if (op == "battle_wait") doBattleWait();
 	else if (op == "battle_result_ok") doBattleResultOk();
@@ -3985,6 +4085,7 @@ struct AgentStartOptions
 	bool present = false;
 	int difficulty = -1;      // -1 = keep the client setting (settings.general.lastDifficulty)
 	int playerColor = -1;     // -1 = keep the default human color of the map
+	bool hotseat = false;
 	int town = -2;            // -2 = keep map default, -1 = FACTION_RANDOM
 	int hero = -2;            // -2 = keep map default, -1 = HERO_RANDOM
 	int bonus = -2;           // -2 = keep map default, -1 = RANDOM, 0=ARTIFACT, 1=GOLD, 2=RESOURCE
@@ -4032,6 +4133,8 @@ void loadStartOptions()
 			startOptions.difficulty = iv;
 		else if (key == "player")
 			startOptions.playerColor = iv;
+		else if (key == "hotseat")
+			startOptions.hotseat = (val == "1");
 		else if (key == "town")
 			startOptions.town = iv;
 		else if (key == "hero")
@@ -4176,7 +4279,7 @@ bool startBattleOnlyFromSettings()
 	try
 	{
 		auto tab = std::make_shared<BattleOnlyModeTab>();
-		tab->startBattle();
+		tab->startBattle(!battleHotseat && startOptions.playerColor == 1);
 		return true;
 	}
 	catch (const std::exception & e)
@@ -4211,8 +4314,14 @@ void startGameStep()
 			{
 				// Battle-only test battle: no scenario file, the lobby tab builds the map.
 				startBattleOnlyMode = true;
+				loadStartOptions();
+				battleHotseat = startOptions.hotseat;
+				std::vector<std::string> names;
+				if (battleHotseat)
+					names = {"Red", "Blue"};
 				GAME->server().resetStateForLobby(EStartMode::NEW_GAME, ESelectionScreen::newGame,
-					EServerMode::LOCAL, {});
+					EServerMode::LOCAL, names);
+				GAME->server().hotseatMode = battleHotseat;
 				appendResult("OK start_phase lobby (battle_only)");
 			}
 			else if (isSaveGame)
@@ -4357,6 +4466,12 @@ void scheduleStateTick()
 }
 }
 
+void AgentBridge::noteStackActivation()
+{
+	if (battleHotseat)
+		++battleActivation;
+}
+
 void AgentBridge::queueGameStart(const std::string & mapName)
 {
 	startMapName = mapName;
@@ -4442,6 +4557,27 @@ void AgentBridge::notePuzzleMap()
 	// agent cannot click the OK button and would otherwise sit in front of this window.
 	puzzleWindowCloseAt = tickFrames.load() + PUZZLE_WINDOW_DWELL_FRAMES;
 	appendResult("INFO puzzle_map_window (auto-close)");
+}
+
+void AgentBridge::writeBattleCasualties(const BattleResult & result)
+{
+	if (!started.load()) return;
+	std::string json = "{\"ts\":" + std::to_string(battleResultTs.load());
+	for (auto side : {BattleSide::ATTACKER, BattleSide::DEFENDER})
+	{
+		json += side == BattleSide::ATTACKER ? ",\"attacker\":[" : ",\"defender\":[";
+		bool first = true;
+		for (const auto & entry : result.casualties[side])
+		{
+			if (!first) json += ",";
+			first = false;
+			json += "{\"creature\":" + std::to_string(entry.first.getNum())
+				+ ",\"count\":" + std::to_string(entry.second)
+				+ ",\"ai_value\":" + std::to_string(entry.first.toCreature()->getAIValue()) + "}";
+		}
+		json += "]";
+	}
+	writeTextFile("battle_casualties.json", json + "}");
 }
 
 void AgentBridge::noteBattleResult(int winner, int result, int mySide,

@@ -282,8 +282,8 @@ def test_bridge_source_guards() -> None:
           'ERR illegal_move' in text and 'toWhichHexMove(available, ctx.active, dest)' in text,
           'illegal_move check')
     check('S1f battle_actions is a read-only command',
-          'op == "battle_actions"' in text
-          and 'else if (op == "battle_actions") doBattleActions();' in text,
+          'op == "battle_actions"' in text.split('const bool readOnly =', 1)[1].split(';', 1)[0]
+          and 'doBattleActions(previewSpell);' in text.split('else if (op == "battle_actions")', 1)[1].split('else if', 1)[0],
           'readOnly + dispatch')
     check('S1g battle observation exposes ammo/counterattacks/stance',
           '\\"shots\\":{\\"available\\":' in text

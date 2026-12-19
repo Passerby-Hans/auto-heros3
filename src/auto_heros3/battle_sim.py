@@ -11,13 +11,13 @@ module rolls such a scenario from the installed game config:
 * primary skills, secondary skills (``tactics`` excluded by default: its deployment phase needs the
   MCP ``battle_start`` click, which the auto-player cannot deliver),
 * combat spells + spellbook, war machines, optional artifacts (backpack slots only),
-* optional town siege,
+* optional town siege or a mirrored field battle with identical slots,
 * optional long-battle preset (``grind``: tanky units, defence 30, expert Armorer) and stack
   amount scaling (``scale``) to stretch one battle to several minutes for long-run/recording tests.
 
 The rolled scenario is exactly the JSON the MCP tool expects::
 
-    session_start(map_name='BattleOnly', battle_only=<scenario>)
+    session_start(map_name='BattleOnly', battle_only=<scenario>, player_color='red')
 
 Everything is read from ``vendor/vcmi-src/build/bin/config``; no game data is modified.
 
@@ -26,10 +26,14 @@ so a rolled battle can be exercised without an agent in the loop.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+import hashlib
 import json
+import math
 import random
 import re
 import shutil
+import tempfile
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -38,8 +42,8 @@ from auto_heros3.paths import repo_root
 
 ROOT = repo_root()
 CONFIG_DIR = ROOT / 'vendor' / 'vcmi-src' / 'build' / 'bin' / 'config'
-DEFAULT_STATE_DIR = ROOT / 'var' / 'agent_mcp_v2'
 DEFAULT_OUT_DIR = ROOT / 'var' / 'runs' / 'arena'
+SIDES = ('attacker', 'defender')
 
 # Terrains that may host a land battle (water/rock battlefields are naval/rock specials).
 LAND_TERRAINS = ('dirt', 'sand', 'grass', 'snow', 'swamp', 'rough', 'subterra', 'lava')
@@ -71,6 +75,58 @@ GRIND_ARMIES = {
     'tankmix': ['diamondGolem'] * 4 + ['hydra'] * 3,
     'diamond': ['diamondGolem'] * 7,
 }
+
+
+def validate_scenario(scenario: dict | None) -> None:
+    """Check the BattleOnly lobby structure without restricting mod-provided identifiers."""
+    slots = scenario.get('slots') if isinstance(scenario, dict) else None
+    if not isinstance(slots, list) or len(slots) != 2:
+        raise ValueError('battle_only.slots must contain the attacker and defender')
+    town = scenario.get('selectedTown')
+    if town is not None and not isinstance(town, str):
+        raise ValueError('selectedTown must be a town identifier')
+    for index, slot in enumerate(slots):
+        field = f'slots[{index}]'
+        if not isinstance(slot, dict):
+            raise ValueError(f'{field} must be an object')
+        hero = slot.get('selectedHero')
+        town_guard = index == 1 and town and town.strip() and hero in (None, '')
+        if not town_guard and (not isinstance(hero, str) or not hero.strip()):
+            raise ValueError(f'{field}.selectedHero must be a hero identifier')
+        army = slot.get('selectedArmy')
+        if not isinstance(army, list) or not 1 <= len(army) <= 7:
+            raise ValueError(f'{field}.selectedArmy must contain 1 to 7 slots')
+        occupied = False
+        for position, stack in enumerate(army):
+            path = f'{field}.selectedArmy[{position}]'
+            if not isinstance(stack, dict):
+                raise ValueError(f'{path} must be an object')
+            unit, amount = stack.get('type'), stack.get('amount')
+            # Native lobby exports can include unoccupied slots with a placeholder count.
+            if unit in (None, '') and amount in (None, -1, 0, 1):
+                continue
+            if not isinstance(unit, str) or not unit.strip():
+                raise ValueError(f'{path}.type must be a creature identifier')
+            if type(amount) is not int or not 1 <= amount <= 2_147_483_647:
+                raise ValueError(f'{path}.amount must be a positive integer in the engine range')
+            occupied = True
+        if not occupied:
+            raise ValueError(f'{field}.selectedArmy needs at least one occupied stack')
+        skills = slot.get('secSkillLevel', [])
+        if (not isinstance(skills, list) or len(skills) > 8
+                or any(not isinstance(entry, dict) for entry in skills)):
+            raise ValueError(f'{field}.secSkillLevel must contain up to 8 skill objects')
+        artifacts = slot.get('artifacts', {})
+        if not isinstance(artifacts, dict) or any(
+                type(pos) is not int or pos < 0 for pos in artifacts.values()):
+            raise ValueError(f'{field}.artifacts must map artifact IDs to non-negative positions')
+        if len(set(artifacts.values())) != len(artifacts):
+            raise ValueError(f'{field}.artifacts contains duplicate positions')
+        # VCMI inserts into a growing backpack. Skipped positions can crash putArtifact.
+        first = BACKPACK_SLOTS[0]
+        backpack = sorted(pos for pos in artifacts.values() if pos >= first)
+        if backpack != list(range(first, first + len(backpack))):
+            raise ValueError(f'{field}.artifacts backpack positions must be consecutive from {first}')
 
 
 # --------------------------------------------------------------------------- config catalogs
@@ -179,11 +235,10 @@ def catalog() -> dict:
     for path in sorted((CONFIG_DIR / 'factions').glob('*.json')):
         data = load_lenient_json(path)
         for key, val in data.items():
-            if isinstance(val, dict) and 'index' in val and ('town' in val or 'nativeTerrain' in val):
+            # The neutral faction has no town. The random placeholder has index -1.
+            if (isinstance(val, dict) and isinstance(val.get('town'), dict)
+                    and isinstance(val.get('index'), int) and val['index'] >= 0):
                 towns.append(key)
-    if not towns:
-        towns = ['castle', 'tower', 'rampart', 'inferno', 'necropolis', 'dungeon',
-                 'stronghold', 'fortress', 'conflux']
 
     return {
         'creatures': list(creatures.values()),
@@ -226,38 +281,6 @@ def _stack_for_key(key: str, scale: int = 1) -> dict | None:
     level = creature['level']
     return {'type': f'core:{key}', 'amount': MAX_COUNT_BY_LEVEL[level] * max(1, int(scale)),
             'level': level, 'faction': creature['faction']}
-
-
-def _grind_side(rng: random.Random, pool: list[dict], scale: int) -> tuple[list[dict], float]:
-    """Seven distinct tanky stacks with randomized counts (level-tier balanced score)."""
-    picks = rng.sample(pool, 7)
-    stacks = []
-    score = 0.0
-    for creature in picks:
-        level = creature['level']
-        count = rng.randint(1, MAX_COUNT_BY_LEVEL[level]) * max(1, int(scale))
-        stacks.append({'type': f'core:{creature["key"]}', 'amount': count,
-                       'level': level, 'faction': creature['faction']})
-        score += (level ** 1.6) * count
-    return stacks, score
-
-
-def _grind_random_sides(rng: random.Random, pool: list[dict],
-                        scale: int) -> tuple[list[dict], list[dict], float]:
-    """Two *different* randomized tanky armies, re-rolled until the tier-score ratio is playable."""
-    ours, our_score = _grind_side(rng, pool, scale)
-    theirs, their_score = _grind_side(rng, pool, scale)
-    for _ in range(200):
-        ratio = our_score / max(their_score, 1e-9)
-        if 0.7 <= ratio <= 1.45:
-            break
-        if ratio > 1.45:
-            theirs, their_score = _grind_side(rng, pool, scale)
-        else:
-            ours, our_score = _grind_side(rng, pool, scale)
-    if {stack['type'] for stack in ours} == {stack['type'] for stack in theirs}:
-        theirs, their_score = _grind_side(rng, pool, scale)
-    return ours, theirs, our_score / max(their_score, 1e-9)
 
 
 def _grind_hero(rng: random.Random, extra_skills: list[str]) -> tuple[list[int], list[dict]]:
@@ -312,20 +335,21 @@ def _army_json(stacks: list[dict]) -> list[dict]:
     return [{'type': s['type'], 'amount': s['amount']} for s in stacks]
 
 
-def _balance(rng: random.Random, creatures: list[dict],
-             scale: int = 1) -> tuple[list[dict], list[dict], float]:
-    """Generate both armies and re-roll until their tier scores are within a playable band."""
+def _balance(rng: random.Random, creatures: list[dict], scale: int = 1, *,
+             distinct_armies: bool = False) -> tuple[list[dict], list[dict], float]:
+    """Check the tier score and optional composition constraint after every draw."""
     ours, our_score = _army(rng, creatures, scale)
     theirs, their_score = _army(rng, creatures, scale)
     for _ in range(200):
-        ratio = our_score / max(their_score, 1e-9)
+        ratio = our_score / their_score
         if 0.7 <= ratio <= 1.45:
-            break
-        if ratio > 1.45:      # we are too strong -> strengthen the enemy
-            theirs, their_score = _army(rng, creatures, scale)
-        else:                 # we are too weak -> strengthen us
+            if not distinct_armies or {s['type'] for s in ours} != {s['type'] for s in theirs}:
+                return ours, theirs, ratio
+        if ratio < 0.7:
             ours, our_score = _army(rng, creatures, scale)
-    return ours, theirs, our_score / max(their_score, 1e-9)
+        else:
+            theirs, their_score = _army(rng, creatures, scale)
+    raise ValueError('Unable to generate balanced armies after 200 attempts')
 
 
 def _skills(rng: random.Random, allow_tactics: bool) -> list[dict]:
@@ -387,7 +411,7 @@ def _slot(rng: random.Random, hero: dict, stacks: list[dict], skills: list[dict]
 def roll_scenario(seed: int, *, allow_tactics: bool = False,
                   with_artifacts: bool = True, siege: bool = False,
                   scale: int = 1, grind: bool = False,
-                  grind_army: str = 'random', magic: bool = True) -> dict:
+                  grind_army: str = 'random', magic: bool = True, mirror: bool = False) -> dict:
     """Roll one battle scenario.  Returns ``{'scenario': <MCP JSON>, 'meta': {...}}``.
 
     ``scale`` multiplies both armies' stack amounts (bigger number battles, same tier balance).
@@ -397,7 +421,10 @@ def roll_scenario(seed: int, *, allow_tactics: bool = False,
     ``magic`` (default ON - Heroes III is a magic game) overrides the hero build with casters:
     expert Wisdom/Intelligence/Sorcery, spellbook and 8 varied combat spells, so the LLM can cast
     once per round for many rounds.  It can be combined with ``grind`` (tanky armies + casters).
+    In a mirrored field battle, both players use the ordinary seed's attacker configuration.
     """
+    if mirror and siege:
+        raise ValueError('Mirror battles require an open field; a town gives the defender fortifications.')
     scale = max(1, int(scale))
     grind_army = str(grind_army or 'random')
     if grind_army not in GRIND_ARMIES:
@@ -411,13 +438,13 @@ def roll_scenario(seed: int, *, allow_tactics: bool = False,
     if grind:
         by_key = {creature['key']: creature for creature in creatures}
         keys = [key for key in GRIND_CREATURES if key in by_key]
-        if len(keys) >= 7:
+        # Two different sets of seven creatures require a pool of at least eight.
+        minimum = 8 if grind_army == 'random' else 7
+        if len(keys) >= minimum:
             pool = [by_key[key] for key in keys]
     terrain = rng.choice(cat['terrains'])
     hero_ours, hero_theirs = rng.sample(heroes, 2)
-    if grind and grind_army == 'random':
-        ours, theirs, ratio = _grind_random_sides(rng, pool, scale)
-    elif named:
+    if named:
         mirrored = [_stack_for_key(key, scale) for key in named]
         if any(stack is None for stack in mirrored):
             # a config without the requested creature: fall back to the mixed pool
@@ -427,10 +454,12 @@ def roll_scenario(seed: int, *, allow_tactics: bool = False,
             theirs = [dict(stack) for stack in mirrored]
             ratio = 1.0
     else:
-        ours, theirs, ratio = _balance(rng, pool, scale)
+        ours, theirs, ratio = _balance(rng, pool, scale, distinct_armies=grind and grind_army == 'random')
 
     scenario: dict = {'selectedTerrain': f'core:{terrain}'}
     if siege:
+        if not cat['towns']:
+            raise ValueError('Siege battles require an installed faction with a town')
         scenario['selectedTown'] = f'core:{rng.choice(cat["towns"])}'
     scenario['slots'] = []
     meta_slots = []
@@ -491,15 +520,53 @@ def roll_scenario(seed: int, *, allow_tactics: bool = False,
         'magic': magic,
         'slots': meta_slots,
     }
+    if mirror:
+        scenario['slots'][1] = deepcopy(scenario['slots'][0])
+        meta_slots[1] = deepcopy(meta_slots[0])
+        meta.update(mirror=True, balance_ratio=1.0)
     return {'scenario': scenario, 'meta': meta}
+
+
+def scenario_digest(scenario: dict) -> str:
+    canonical = json.dumps(scenario, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def load_roll(path: Path) -> dict:
+    """Treat the actual scenario as authoritative, including for archived runs."""
+    scenario = json.loads(path.read_text(encoding='utf-8-sig'))
+    validate_scenario(scenario)
+    sidecar = path.with_suffix('.meta.json')
+    if path.name == 'scenario.json' and not sidecar.exists():
+        sidecar = path.with_name('meta.json')
+    digest = scenario_digest(scenario)
+    meta = {'source': str(path), 'scenario_sha256': digest}
+    if sidecar.is_file():
+        saved = json.loads(sidecar.read_text(encoding='utf-8-sig'))
+        if isinstance(saved, dict):
+            if saved.get('scenario_sha256') == digest:
+                meta = saved
+            elif 'scenario_sha256' not in saved and type(saved.get('seed')) is int:
+                # Old sidecars lack a digest. Only reuse labels for a reproducible match.
+                opts = {k: saved[k] for k in ('allow_tactics', 'with_artifacts', 'siege',
+                        'scale', 'grind', 'grind_army', 'magic', 'mirror') if saved.get(k) is not None}
+                generated = roll_scenario(saved['seed'], **opts)
+                if generated['scenario'] == scenario:
+                    meta = dict(generated['meta'], scenario_sha256=digest)
+    return {'scenario': scenario, 'meta': meta}
+
 
 def format_summary(roll: dict) -> str:
     """Human-readable Chinese summary of a rolled battle."""
     meta = roll['meta']
+    if not meta.get('slots'):
+        return json.dumps(roll['scenario'], ensure_ascii=False, indent=1)
     flags = []
     if meta.get('grind'):
         flags.append('长局 grind'
                      + (f"({meta['grind_army']})" if meta.get('grind_army') else ''))
+    if meta.get('mirror'):
+        flags.append('双方镜像')
     if meta.get('magic'):
         flags.append('魔法英雄')
     if int(meta.get('scale') or 1) > 1:
@@ -507,8 +574,8 @@ def format_summary(roll: dict) -> str:
     extra = (' | ' + ' | '.join(flags)) if flags else ''
     lines = [f"seed={meta['seed']} | {meta['terrain']} | "
              f"{'攻城战（有城镇）' if meta['siege'] else '野外战（无城镇）'} | "
-             f"实力比 ours/theirs≈{meta['balance_ratio']}{extra}"]
-    for label, slot in zip(('我方 RED', '敌方 BLUE'), meta['slots']):
+             f"实力比 攻/守≈{meta['balance_ratio']}{extra}"]
+    for label, slot in zip(('进攻方 RED', '防守方 BLUE'), meta['slots']):
         lines.append(f"{label}: {slot['hero']}（{slot['faction']}）prim={slot['prim']}")
         lines.append(f"  部队: {', '.join(slot['army'])}")
         if slot['skills']:
@@ -523,6 +590,44 @@ def format_summary(roll: dict) -> str:
     return '\n'.join(lines)
 
 
+def settlement_summary(result: dict, ledger: dict, *, since_ms: int, side: int) -> dict:
+    """Accept only one consistent engine result and its matching casualty ledger."""
+    if not isinstance(result, dict) or result.get('valid') is not True:
+        raise ValueError('missing battle result')
+    ts = result.get('ts')
+    if type(ts) is not int or ts <= 0 or ts < since_ms or ts > time.time() * 1000 + 50:
+        raise ValueError('stale battle result')
+    if (type(side) is not int or side not in (0, 1) or type(result.get('my_side')) is not int
+            or result['my_side'] != side):
+        raise ValueError('battle result belongs to the wrong side')
+    winner = result.get('winner')
+    if type(winner) is not int or winner not in (-1, 0, 1, 2):
+        raise ValueError('invalid winner')
+    outcome = ('draw' if winner in (-1, 2) else 'victory' if winner == side else 'defeat')
+    if result.get('outcome') != outcome or result.get('we_won') is not (winner == side):
+        raise ValueError('inconsistent battle outcome')
+    if not isinstance(ledger, dict) or type(ledger.get('ts')) is not int or ledger['ts'] != ts:
+        raise ValueError('missing or stale battle casualties')
+    summary = {'outcome': outcome}
+    for index, key in enumerate(SIDES):
+        losses = ledger.get(key)
+        if not isinstance(losses, list):
+            raise ValueError(f'missing {key} casualties')
+        count = value = 0
+        for row in losses:
+            if not isinstance(row, dict) or any(type(row.get(k)) is not int or row[k] < 0
+                                                for k in ('count', 'ai_value')):
+                raise ValueError(f'invalid {key} casualty row')
+            count += row['count']
+            value += row['count'] * row['ai_value']
+        if type(result.get(key + '_losses')) is not int or count != result[key + '_losses']:
+            raise ValueError(f'{key} loss count mismatch')
+        label = 'own' if index == side else 'enemy'
+        summary[label + '_loss'] = count
+        summary[label + '_loss_value'] = value
+    return summary
+
+
 # --------------------------------------------------------------------------- auto player
 def _crash_files() -> dict[str, float]:
     """Crash dumps/flags written by the VCMI crash handler, keyed by name -> mtime."""
@@ -531,188 +636,202 @@ def _crash_files() -> dict[str, float]:
                 'VCMI_client.exe_crashinfo*')}
 
 
-def auto_play(seed: int, roll: dict | None = None, *, max_seconds: float = 300.0,
-              state_dir: Path | str = DEFAULT_STATE_DIR,
-              out_dir: Path | str = DEFAULT_OUT_DIR,
-              display_index: int | None = None,
+def auto_play(seed: int | None = None, roll: dict | None = None, *, max_seconds: float = 300.0,
+              state_dir: Path | str | None = None, out_dir: Path | str = DEFAULT_OUT_DIR,
+              display_index: int | None = None, side: str = 'attacker', mirror: bool = False,
               scale: int = 1, grind: bool = False, grind_army: str = 'random',
               magic: bool = True) -> dict:
-    """Launch one rolled battle through the bridge and play it with a simple policy.
-
-    ``display_index`` selects the SDL display for the client window (the virtual display when it is
-    available; use ``tools/display_probe.py`` to find its index).  ``None`` keeps the legacy
-    off-screen placement.
-
-    Returns a result dict (also written to ``<out_dir>/<stamp>-seed<seed>/summary.json`` together
-    with the scenario, bridge results and client log).  Used to smoke-test random rolls; the agent
-    plays through the MCP tools instead (``session_start(battle_only=<scenario>)``).
-    """
+    """Run one isolated bridge smoke test. Only verified settlements are successful."""
     from auto_heros3.runtime.vcmi_agent import VcmiAgent
 
+    seat = SIDES.index(side)
+    if not math.isfinite(max_seconds) or max_seconds <= 0:
+        raise ValueError('max_seconds must be positive and finite')
     if roll is None:
+        if seed is None:
+            seed = random.SystemRandom().randrange(1, 1_000_000)
         roll = roll_scenario(seed, scale=scale, grind=grind, grind_army=grind_army,
-                             magic=magic)
-    scenario, meta = roll['scenario'], roll['meta']
-    state_dir = Path(state_dir).resolve()
-    state_dir.mkdir(parents=True, exist_ok=True)
-    (state_dir / 'battle_only.json').write_text(
-        json.dumps(scenario, ensure_ascii=False, indent=1), encoding='utf-8')
-
-    stamp = time.strftime('%Y%m%d-%H%M%S')
-    tag = f'{stamp}-seed{seed}'
-    if grind:
-        tag += f'-grind-{grind_army}'
-    if magic:
-        tag += '-magic'
-    if int(scale or 1) > 1:
-        tag += f'-x{scale}'
-    ev = Path(out_dir).resolve() / tag
-    ev.mkdir(parents=True, exist_ok=True)
-    (ev / 'scenario.json').write_text(json.dumps(scenario, ensure_ascii=False, indent=1),
-                                      encoding='utf-8')
-    (ev / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1),
-                                  encoding='utf-8')
+                             magic=magic, mirror=mirror)
+    scenario = roll['scenario']
+    validate_scenario(scenario)
+    meta = dict(roll['meta'], scenario_sha256=scenario_digest(scenario))
+    seed = meta.get('seed')
+    if any(skill and skill.get('skill') == 'core:tactics' for skill in
+           scenario['slots'][seat].get('secSkillLevel', [])):
+        raise ValueError('tactics deployment requires MCP battle_start()')
+    output = Path(out_dir).resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    label = f'seed{seed}' if type(seed) is int else 'custom'
+    tag = time.strftime('%Y%m%d-%H%M%S') + f'-{label}-{side}-'
+    ev = Path(tempfile.mkdtemp(dir=output, prefix=tag))
+    state = Path(state_dir).resolve() if state_dir is not None else ev / 'state'
+    state.mkdir(parents=True, exist_ok=True)
+    if (state / 'session.json').exists():
+        raise ValueError(f'refusing to replace an existing session in {state}')
+    for path, data in ((ev / 'scenario.json', scenario), (ev / 'meta.json', meta),
+                       (state / 'battle_only.json', scenario)):
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding='utf-8')
+    (state / 'start_options.txt').write_text(f'player={seat}\n', encoding='utf-8')
     (ev / 'summary.txt').write_text(format_summary(roll) + '\n', encoding='utf-8')
-
-    agent = VcmiAgent(str(state_dir), 'BattleOnly', log=False, battle_only=scenario,
-                      display_index=display_index)
     crash_before = _crash_files()
-    result = {'seed': seed, 'evidence': str(ev), 'started': time.strftime('%H:%M:%S')}
+    result = {'ok': False, 'seed': seed, 'side': side, 'evidence': str(ev),
+              'start_ok': False, 'started': time.strftime('%H:%M:%S'), 'end_reason': 'start_failed'}
+    t0 = time.monotonic()
+    since_ms = int(time.time() * 1000)
     try:
-        t0 = time.time()
+        agent = VcmiAgent(str(state), 'BattleOnly', log=False, battle_only=scenario,
+                          display_index=display_index)
         result['start_ok'] = bool(agent.start())
-        if not result['start_ok']:
-            result['end_reason'] = 'start_failed'
-            return result
-        try:
-            agent.wait_in_game(120)
-        except Exception as exc:  # noqa: BLE001 - recorded, not fatal
-            result['start_warning'] = type(exc).__name__
-        result.update(_battle_loop(agent, state_dir, max_seconds))
-        result['battle_seconds'] = round(time.time() - t0, 1)
-        time.sleep(3.0)
-        for name in ('results.log', 'start_config.json'):
-            try:
-                shutil.copy2(state_dir / name, ev / name)
-            except OSError:
-                pass
-        try:
-            shutil.copy2(ROOT / 'var' / 'logs' / 'vcmi' / 'VCMI_Client_log.txt',
-                         ev / 'client-log.txt')
-        except OSError:
-            pass
-        log = (ev / 'client-log.txt').read_text(encoding='utf-8', errors='replace')
-        res = (ev / 'results.log').read_text(encoding='utf-8', errors='replace')
-        result['log_player_ends_game'] = 'PlayerEndsGame' in log
-        result['log_connection_closed'] = 'Closed connection' in log
-        result['log_guard_no_interface'] = 'no client battle interface' in log
-        result['log_crash_handler'] = 'Crashhandler' in log or 'Disaster happened' in log
-        result['log_result_auto_ok'] = 'AUTO battle_result_ok' in res
-        crash_after = _crash_files()
-        result['new_crash_files'] = sorted(set(crash_after) - set(crash_before))
-        result['crash_mtime_changed'] = sorted(
-            name for name, mtime in crash_after.items()
-            if name in crash_before and mtime != crash_before[name])
+        if result['start_ok']:
+            st = agent.wait_in_game(120)
+            result.update(player=st.get('player'), offscreen=agent.window_is_offscreen())
+            if st.get('player') != seat:
+                raise ValueError(f"expected player {seat}, got {st.get('player')}")
+            _battle_loop(agent, state, max_seconds, result, since_ms=since_ms, seat=seat)
+    except Exception as exc:
+        result.update(end_reason='error', error=f'{type(exc).__name__}: {exc}')
     finally:
-        stop = agent.stop()
-        result['stop'] = {'killed': stop.get('killed'), 'leftover': stop.get('leftover')}
+        result['battle_seconds'] = round(time.monotonic() - t0, 1)
+        if result['start_ok']:
+            try:
+                result['stop'] = agent.stop()
+            except Exception as exc:
+                result['cleanup_error'] = str(exc)
+        for name in ('results.log', 'battle_casualties.json', 'start_config.json'):
+            if (state / name).is_file() and state != ev:
+                shutil.copy2(state / name, ev / name)
+        log = ROOT / 'var' / 'logs' / 'vcmi' / 'VCMI_Client_log.txt'
+        if result['start_ok'] and log.is_file():
+            shutil.copy2(log, ev / 'client-log.txt')
+        crash_after = _crash_files()
+        result['new_crash_files'] = sorted(name for name, mtime in crash_after.items()
+                                           if crash_before.get(name) != mtime)
+        stop = result.get('stop', {})
+        result['ok'] = (result['end_reason'] == 'settled' and stop.get('killed') is True
+                        and not stop.get('leftover') and not result['new_crash_files'])
         (ev / 'summary.json').write_text(json.dumps(result, ensure_ascii=False, indent=1),
                                          encoding='utf-8')
     return result
 
 
-def _battle_loop(agent, state_dir: Path, max_seconds: float) -> dict:
-    result = {'actions': 0, 'casts': 0, 'end_reason': 'timeout', 'last_battle': None,
-              'last_totals': None}
-    t0 = time.time()
-    while time.time() - t0 < max_seconds:
+def _battle_loop(agent, state: Path, seconds: float, result: dict, *, since_ms: int, seat: int):
+    from auto_heros3.runtime.vcmi_agent import StaleStateError
+
+    result.update(actions=0, casts=0, cast_submissions=0, end_reason='time_limit')
+    last_cast_round = None
+    pending_cast = None
+    pending_order = None
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         try:
-            st = agent.state(5)
-        except Exception as exc:  # noqa: BLE001 - the session is gone once the battle ended
-            result['end_reason'] = f'state_error:{type(exc).__name__}'
-            return result
-        battle = st.get('battle')
-        if not battle:
-            deadline = time.time() + 15
-            while time.time() < deadline:
-                try:
-                    st2 = agent.state(5)
-                except Exception:  # noqa: BLE001
-                    result['end_reason'] = 'battle_ended'
-                    return result
-                if st2.get('in_game') is False:
-                    result['end_reason'] = 'battle_ended'
-                    return result
-                time.sleep(0.8)
-            result['end_reason'] = 'no_battle'
-            return result
+            st = agent.state(min(2.0, deadline - time.monotonic()))
+        except StaleStateError:
+            # The bridge keeps the final receipt in state.json after in_game becomes false.
+            st = agent.raw_state()
+            if (not st or st.get('in_game') is not False or not st.get('battle_result')
+                    or st.get('protocol', 2) != 2
+                    or (st.get('session_id') and st['session_id'] != agent.session.session_id)):
+                raise
+        receipt = st.get('battle_result')
+        if receipt:
+            result['battle_result'] = receipt
+            ledger = json.loads((state / 'battle_casualties.json').read_text(encoding='utf-8'))
+            result.update(settlement_summary(receipt, ledger, since_ms=since_ms, side=seat))
+            result['end_reason'] = 'settled'
+            return
+        battle = st.get('battle') or {}
+        if pending_cast:
+            if (battle.get('hero_mana', math.inf) < pending_cast.get('hero_mana', 0)
+                    or battle.get('cast_spells', 0) > pending_cast.get('cast_spells', 0)):
+                result['casts'] += 1
+                pending_cast = None
+            elif battle.get('round') != last_cast_round:
+                pending_cast = None
+        # The bridge infers the side from surviving stacks. With no own stacks
+        # left it can briefly report -1 before the settlement is published.
+        if not battle.get('active') or battle.get('my_side') in (None, -1):
+            time.sleep(0.2)
+            continue
+        if battle.get('my_side') != seat:
+            raise ValueError('unexpected battle side')
+        active = battle.get('active_stack')
         stacks = battle.get('stacks') or []
-        my_side = battle.get('my_side', 0)
-        actor = next((s for s in stacks if s.get('id') == battle.get('active_stack')), None)
-        result['last_battle'] = {k: battle.get(k) for k in ('round', 'active_stack')}
-        result['last_totals'] = {
-            'ours': sum(s['count'] for s in stacks if s.get('side') == my_side),
-            'theirs': sum(s['count'] for s in stacks if s.get('side') != my_side),
-        }
-        if battle.get('round') == 0 or (actor and actor.get('side') != my_side):
-            time.sleep(0.6)
+        if pending_order is not None:
+            # The bridge acknowledges before animation and handover. A morale bonus
+            # can give the same unit another turn, but never replay an unchanged frame.
+            previous, sent_at = pending_order
+            if (previous['round'] == battle.get('round')
+                    and previous['active_stack'] == active
+                    and (time.monotonic() - sent_at < 2 or previous['stacks'] == stacks)):
+                time.sleep(0.15)
+                continue
+            pending_order = None
+        actor = next((s for s in stacks if s.get('id') == active), None)
+        result['last_battle'] = {'round': battle.get('round'), 'active_stack': active}
+        if not actor or actor.get('side') != seat or not battle.get('round'):
+            time.sleep(0.25)
             continue
-        rr = agent.execute('battle_actions', verify=None, result_timeout=15)
-        if rr.status != 'COMPLETED':
-            time.sleep(0.6)
+        query = agent.execute('battle_actions', verify=None, result_timeout=10)
+        if query.status != 'COMPLETED':
+            time.sleep(0.25)
             continue
-        try:
-            ba = json.loads((state_dir / 'battle_actions.json').read_text(encoding='utf-8'))
-        except (OSError, json.JSONDecodeError):
-            time.sleep(0.6)
+        ba = json.loads((state / 'battle_actions.json').read_text(encoding='utf-8'))
+        if not ba.get('mine') or ba.get('active') != active:
+            time.sleep(0.2)
             continue
         targets = ba.get('targets') or []
-        my_stack = next((s.get('id') for s in stacks if s.get('side') == my_side), None)
-        hero = ba.get('hero') or {}
-        if hero.get('can_cast') and targets and _try_cast(agent, ba, targets, my_stack, result):
-            continue
-        acted = False
-        for target in targets:
-            if target.get('can_melee') or target.get('walk') or target.get('can_shoot'):
-                agent.execute(f"battle_attack {target['id']} auto", verify=None,
-                              result_timeout=15)
-                result['actions'] += 1
-                acted = True
-                break
-        if not acted and targets:
-            enemy_hex = targets[0].get('hex')
-            best, best_dist = None, None
-            for hx, hy in ba.get('move_hexes') or []:
-                dist = (hx - enemy_hex[0]) ** 2 + (hy - enemy_hex[1]) ** 2
-                if best_dist is None or dist < best_dist:
-                    best_dist, best = dist, (hx, hy)
-            if best:
-                agent.execute(f'battle_move {best[0]} {best[1]}', verify=None, result_timeout=15)
-                result['actions'] += 1
-                acted = True
-        if not acted:
-            agent.execute('battle_wait', verify=None, result_timeout=15)
-            result['actions'] += 1
+        if (targets and (ba.get('hero') or {}).get('can_cast')
+                and battle['round'] != last_cast_round):
+            last_cast_round = battle['round']
+            if _try_cast(agent, ba, targets, active, result):
+                pending_cast = battle
+                time.sleep(0.4)
+                continue
+        cmd = _stack_order(ba, targets)
+        action = agent.execute(cmd, verify=None, result_timeout=15)
+        if action.status == 'REJECTED':
+            if any(reason in action.line for reason in
+                   ('not_my_turn', 'no_active_stack', 'no_battle')):
+                time.sleep(0.25)
+                continue
+            if cmd != 'battle_defend':
+                # Never apply a fallback order to a new actor.
+                fresh = agent.raw_state() or {}
+                if fresh.get('battle') != battle:
+                    continue
+                cmd = 'battle_defend'
+                action = agent.execute(cmd, verify=None, result_timeout=15)
+        if action.status != 'COMPLETED':
+            raise RuntimeError(f'{cmd}: {action.status} {action.line}')
+        pending_order = (battle, time.monotonic())
+        result['actions'] += 1
         time.sleep(0.5)
-    result['end_reason'] = 'time_limit'
-    return result
+
+
+def _stack_order(ba: dict, targets: list[dict]) -> str:
+    for target in targets:
+        if target.get('can_melee') or target.get('walk') or target.get('can_shoot'):
+            return f"battle_attack {target['id']} auto"
+    moves = ba.get('move_hexes') or []
+    if targets and moves and targets[0].get('hex'):
+        x, y = targets[0]['hex']
+        best = min(moves, key=lambda pos: (pos[0] - x) ** 2 + (pos[1] - y) ** 2)
+        if best != (ba.get('actor') or {}).get('hex'):
+            return f'battle_move {best[0]} {best[1]}'
+    return 'battle_defend'
 
 
 def _try_cast(agent, battle_actions: dict, targets: list[dict], my_stack, result: dict) -> bool:
-    """Cast one affordable spell when the RNG-ish policy decides to; returns True when cast."""
-    import random as _random
+    """Attempt one affordable spell without retrying ambiguous submissions."""
     spells = [s for s in battle_actions.get('spells') or [] if s.get('can_cast')]
     if not spells:
         return False
     spell = spells[0]
     info = spell_by_index(int(spell['id']))
     beneficial = bool(info and info['beneficial'])
-    if beneficial:
-        if my_stack is None:
-            return False
-        cmd = f'battle_cast_spell {spell["id"]} unit {my_stack}'
-    elif spell.get('target_kind') == 'unit':
-        cmd = f'battle_cast_spell {spell["id"]} unit {targets[0]["id"]}'
+    if spell.get('target_kind') == 'unit':
+        target = my_stack if beneficial else targets[0]['id']
+        cmd = f'battle_cast_spell {spell["id"]} unit {target}'
     elif spell.get('target_kind') == 'hex':
         hexpos = targets[0].get('hex')
         if not hexpos:
@@ -721,8 +840,10 @@ def _try_cast(agent, battle_actions: dict, targets: list[dict], my_stack, result
     else:
         cmd = f'battle_cast_spell {spell["id"]}'
     rr = agent.execute(cmd, verify=None, result_timeout=15)
+    if rr.status == 'UNKNOWN':
+        raise RuntimeError(f'{cmd}: unknown submission status')
     if rr.status != 'COMPLETED':
         return False
-    result['casts'] += 1
+    result['cast_submissions'] += 1
     result['actions'] += 1
     return True

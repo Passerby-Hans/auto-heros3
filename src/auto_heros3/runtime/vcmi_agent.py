@@ -51,6 +51,7 @@ for _path in (str(_REPO), str(_REPO / 'tools'), str(_REPO / 'src')):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
+from auto_heros3.battle_sim import validate_scenario  # noqa: E402
 from auto_heros3.paths import repo_root  # noqa: E402
 from auto_heros3.recording.lock_guard import recording_lock_guard  # noqa: E402
 
@@ -339,8 +340,8 @@ class VcmiAgent:
                  offscreen: bool = True, log: bool = True, max_state_age: float = 3.0,
                  display_index: int | None = None, battle_only: dict | None = None):
         self.dir = Path(bridge_dir).resolve()
-        self.map_name = map_name
-        self.battle_only = battle_only if isinstance(battle_only, dict) else None
+        self.map_name = 'BattleOnly' if map_name == 'Maps/BattleOnly' else map_name
+        self.battle_only = battle_only
         self.display_index = None if display_index is None else int(display_index)
         self.offscreen = bool(offscreen) and self.display_index is None
         self.log = log
@@ -445,11 +446,12 @@ class VcmiAgent:
         x, y, w, h = rect
         return (x + w <= left) or (x >= left + vw) or (y + h <= top) or (y >= top + vh)
 
-    def _place_offscreen(self) -> bool:
+    def _place_offscreen(self, client_pid: int) -> bool:
         """Move the game window completely outside the virtual desktop (never a focus steal)."""
         if not self.hwnd:
             return False
         import ctypes
+        from auto_heros3.runtime import vcmi_shot
         u = ctypes.WinDLL('user32')
         u.SetProcessDPIAware()
         left, top, vw, vh = self._virtual_screen()
@@ -464,6 +466,8 @@ class VcmiAgent:
         ]
         SWP_NOSIZE, SWP_NOZORDER, SWP_NOACTIVATE = 0x1, 0x4, 0x10
         for x, y in candidates:
+            if vcmi_shot.window_process_id(self.hwnd) != client_pid:
+                return False
             u.SetWindowPos(self.hwnd, 0, int(x), int(y), 0, 0,
                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
             time.sleep(0.15)
@@ -471,12 +475,19 @@ class VcmiAgent:
                 return True
         return False
 
-    def _offscreen_watchdog(self) -> None:
+    def _offscreen_watchdog(self, session: Session) -> None:
         """Keep the window off-screen for the whole session (game may re-centre itself)."""
+        from auto_heros3.runtime import vcmi_shot
+
+        # MCP can stop the game through a fresh VcmiAgent, which does not share our Event.
         while not self._stop_watch.is_set():
             try:
-                if self.hwnd and not self.window_is_offscreen():
-                    self._place_offscreen()
+                if not session.alive() or not self.hwnd:
+                    return
+                if vcmi_shot.window_process_id(self.hwnd) != session.client_pid:
+                    return
+                if not self.window_is_offscreen():
+                    self._place_offscreen(session.client_pid)
             except Exception:
                 pass
             self._stop_watch.wait(2.0)
@@ -662,6 +673,8 @@ class VcmiAgent:
             raise
 
     def _start_impl(self, timeout: float = 120.0) -> bool:
+        if self.map_name == 'BattleOnly' or self.battle_only is not None:
+            validate_scenario(self.battle_only)
         self.dir.mkdir(parents=True, exist_ok=True)
         # Host command safety: validate the map name *before* any process/file side effects.
         if self.map_name and not MAP_NAME_RE.match(self.map_name):
@@ -795,16 +808,12 @@ class VcmiAgent:
             self._print('[agent] client process never appeared')
             self._abort_start()
             return False
-        sys_path = str(ROOT / 'tools')
-        import sys
-        if sys_path not in sys.path:
-            sys.path.insert(0, sys_path)
-        import vcmi_shot
+        from auto_heros3.runtime import vcmi_shot
         t0 = time.time()
         win = None
         while time.time() - t0 < timeout:
-            ws = vcmi_shot.find_window()
-            if ws:
+            ws = vcmi_shot.find_window_for_pid(client_pid)
+            if ws and ws[0][2]:
                 win = ws[0]
                 break
             time.sleep(0.5)
@@ -813,23 +822,11 @@ class VcmiAgent:
             self._abort_start(client_pid=client_pid, create_time=create_time)
             return False
         self.hwnd = win[0]
-        time.sleep(1.0)
         try:
-            self._place_and_mute()
+            self._place_window(client_pid)
         except Exception:
-            self._restore_video_settings()
-            self._restore_battle_settings()
             self._abort_start(client_pid=client_pid, create_time=create_time)
             raise
-        if self.offscreen:
-            # legacy mode: hard guarantee the window is outside the virtual desktop
-            if not self._place_offscreen():
-                self._print('[agent] ERROR: cannot place the window off-screen - aborting start')
-                self._abort_start(client_pid=client_pid, create_time=create_time)
-                raise BridgeError('refusing to run a game that is not off-screen')
-            self._stop_watch.clear()
-            self._watch_thread = threading.Thread(target=self._offscreen_watchdog, daemon=True)
-            self._watch_thread.start()
         audio_ready = True
         audio_ready_detail = 'disk relay path (legacy)'
         if self.audio_driver == 'a3capture':
@@ -877,6 +874,11 @@ class VcmiAgent:
                 f"repo_head={self.contract.get('repo_head')} "
                 f"client_source_matches_head={self.contract.get('source_matches_head')}")
         self._save_session(sess)
+        if self.offscreen:
+            self._stop_watch.clear()
+            self._watch_thread = threading.Thread(target=self._offscreen_watchdog,
+                                                  args=(sess,), daemon=True)
+            self._watch_thread.start()
         # A successful managed install may remain for subsequent native starts.
         # Only a failed launch rolls back automatically; disk starts restore it.
         self._sdl_stage_active = False
@@ -931,11 +933,13 @@ class VcmiAgent:
                 data = json.loads(raw.decode('utf-8-sig'))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                 raise BridgeError(f'cannot parse VCMI settings for session launch: {exc}') from exc
-            if self.display_index is not None:
+            if self.offscreen or self.display_index is not None:
                 video = data.setdefault('video', {})
                 if not isinstance(video, dict):
                     raise BridgeError('VCMI video settings is not an object')
-                video['displayIndex'] = int(self.display_index)
+                # A remote session may have fewer displays than the user's last desktop.
+                # Launch windowed on the primary display before moving outside the desktop.
+                video['displayIndex'] = 0 if self.offscreen else self.display_index
                 video['fullscreen'] = False
                 video['resolution'] = {'width': 1024, 'height': 768}
             # The game writes its audio to the SDL disk sink, never to the physical endpoint.  Raise
@@ -994,19 +998,17 @@ class VcmiAgent:
     def _restore_battle_settings(self) -> None:
         _restore_config(VCMI_PERSISTENT, self._battle_backup_file, 'battle', self._battle_backup)
 
-    def _place_and_mute(self) -> None:
-        import sys
-        sys.path.insert(0, str(ROOT / 'tools'))
-        import vcmi_shot
-        wins = vcmi_shot.find_window()
-        if not wins:
-            return
-        self.hwnd = wins[0][0]
+    def _place_window(self, client_pid: int) -> None:
         import ctypes
+        from auto_heros3.runtime import vcmi_shot
+
+        if not self.hwnd or vcmi_shot.window_process_id(self.hwnd) != client_pid:
+            raise BridgeError('VCMI window no longer belongs to the launched client')
         user32 = ctypes.WinDLL('user32')
         user32.SetProcessDPIAware()
         if self.offscreen:
-            self._place_offscreen()
+            if not self._place_offscreen(client_pid):
+                raise BridgeError('refusing to run a game that is not off-screen')
         elif self.display_index is None:
             user32.SetWindowPos(self.hwnd, 0, 0, 0, 0, 0, 0x1 | 0x4 | 0x10)
         # display_index is not None: keep the first-created SDL window exactly where the

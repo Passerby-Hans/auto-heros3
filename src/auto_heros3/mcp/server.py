@@ -132,6 +132,7 @@ except Exception:  # pragma: no cover
     except Exception:
         Image = None  # type: ignore
 
+from auto_heros3.battle_sim import validate_scenario  # noqa: E402
 from vcmi_agent import VcmiAgent  # noqa: E402
 # action -> (bridge command, ordered argument names).  B0.3: the table lives in
 # auto_heros3.domain.action_specs and is re-exported here for call sites and tests.
@@ -176,7 +177,7 @@ def _agent() -> VcmiAgent:
     a.session = a._load_session()
     try:
         import vcmi_shot
-        wins = vcmi_shot.find_window()
+        wins = vcmi_shot.find_window_for_pid(a.session.client_pid) if a.session and a.session.alive() else []
         if wins:
             a.hwnd = wins[0][0]
     except Exception:
@@ -1201,6 +1202,7 @@ _RESTORE_POLL_SECONDS = 1.0
 _ARCHIVE_FILES = ('actions.jsonl', 'results.log', 'events.jsonl', 'events_cursor.json',
                   'events_state.json', 'commands.txt', 'state.json', 'state_epoch.json',
                   'start_options.txt', 'start_options_applied.txt', 'start_config.json',
+                  'battle_only.json', 'battle_casualties.json',
                   'overlay.jsonl', 'overlay_history.jsonl', 'overlay.jsonl.prev',
                   'overlay_history.1.jsonl', 'saves.json', 'run.json', 'epochs.jsonl',
                   'recording.json', 'recording.lock', 'unresolved.json', 'action_index.json',
@@ -1874,16 +1876,16 @@ def session_start(map_name: str = 'Maps/Arrogance',
       starting_hero: hero identifier from config/heroes (e.g. "sylvia"), numeric id, or "random"
       starting_bonus: random | artifact | gold | resource
       turn_time_seconds / battle_time_seconds / unit_time_seconds: H3 turn timers (0 = unlimited)
-    display_index: opt-in SDL display index for first-window placement (e.g. 2 = the dedicated
-      VDD on this host). When set, VCMI settings are patched before launch and restored on
-      session_stop; the window is NOT moved off-screen and the off-screen watchdog is disabled.
-      Default None preserves the legacy off-screen behavior.
+    display_index: omit for off-screen placement. An explicit index selects an already active
+      SDL display and disables the off-screen watchdog. VCMI settings are patched before launch
+      and restored on session_stop. This option never enables a Windows display.
     battle_only: VCMI 纯战斗（Battle Only）测试模式。传入与大厅"纯战斗"页相同的
       BattleOnlyModeStartInfo JSON（selectedTerrain / selectedTown / slots 里每个英雄的
       selectedHero、selectedArmy(7 格，{"type":"core:gorgon","amount":10})、primSkillLevel、
       secSkillLevel、spells、spellBook、warMachines），客户端即时生成一次性地图并直接开战；
       战斗结束后服务端自动关闭（单场战斗专用）。传了该参数时 map_name 被强制为 "BattleOnly"，
-      普通开局选项 difficulty/player_color/starting_* 不适用。省略 selectedTown 表示
+      player_color 可选 red（默认，进攻）或 blue（防守），不改变 slots 顺序。
+      普通开局选项 difficulty/starting_* 不适用。省略 selectedTown 表示
       FactionID::ANY（两个英雄在野外直接对战，无城镇攻城）。
     Only options the map allows are applied; the client logs what actually became effective.
     A NEW scenario also rotates the logical run: the outgoing run's identity-chain files
@@ -1892,13 +1894,19 @@ def session_start(map_name: str = 'Maps/Arrogance',
     (RESUMING a save keeps the chain - the restore receipt is the parent evidence).
     """
     target = (map_name or '').strip()
+    battle_side = None
     if battle_only is not None or target in ('BattleOnly', 'Maps/BattleOnly'):
         # VCMI battle-only test mode: the client generates a throw-away map from this JSON and
         # starts the single battle it describes (server shuts down when the battle is over).
         target = 'BattleOnly'
-        if battle_only is None:
-            battle_only = {}
-        _atomic_write_json(_dir() / 'battle_only.json', battle_only)
+        try:
+            validate_scenario(battle_only)
+        except ValueError as exc:
+            return {'ok': False, 'sent': False, 'status': 'rejected', 'error': str(exc)}
+        battle_side = 0 if player_color is None else _player_color_id(player_color)
+        if isinstance(player_color, bool) or battle_side not in (0, 1):
+            return {'ok': False, 'sent': False, 'status': 'rejected',
+                    'error': 'BattleOnly requires red (attacker) or blue (defender)'}
     elif target.startswith('Saves/') or target.lower().endswith('.vsgm1'):
         pass  # reopen an existing save
     elif not target.startswith('Maps/'):
@@ -1946,7 +1954,11 @@ def session_start(map_name: str = 'Maps/Arrogance',
     resolved: dict = {}
     errors: list[str] = []
     option_lines: dict = {}
-    if not resumed and battle_only is None:
+    if battle_only is not None:
+        _atomic_write_json(_dir() / 'battle_only.json', battle_only)
+        resolved = {'player': battle_side}
+        _write_start_options({'player': str(battle_side)})
+    elif not resumed:
         resolved, option_lines, errors = _build_start_options({
             'difficulty': difficulty, 'player_color': player_color,
             'starting_town': starting_town, 'starting_hero': starting_hero,
@@ -1964,11 +1976,15 @@ def session_start(map_name: str = 'Maps/Arrogance',
             _write_start_options(option_lines)
     a = VcmiAgent(str(_dir()), target, log=False, display_index=display_index,
                   battle_only=battle_only)
+    started = False
     try:
-        if not a.start():
+        started = a.start()
+        if not started:
             return {'ok': False, 'error': 'client did not start',
                     'option_errors': errors or None, 'archive': _archive_summary(archive)}
         st = a.wait_in_game(240)
+        if battle_side is not None and st.get('player') != battle_side:
+            raise RuntimeError(f"BattleOnly expected player {battle_side}, got {st.get('player')}")
         contract = dict(a.contract or {})
         engine = _engine_identity(a, st)
         if resumed and save_target is not None:
@@ -2036,6 +2052,7 @@ def session_start(map_name: str = 'Maps/Arrogance',
                 'day': (st.get('date') or {}).get('day'),
                 'run_id': run.get('run_id'), 'branch_id': run.get('branch_id'),
                 'epoch': run.get('epoch'), 'resumed': False,
+                **({'battle_side': st['player']} if battle_side is not None else {}),
                 'offscreen': a.window_is_offscreen(),
                 'start_options': resolved or None,
                 'start_options_applied': applied or None,
@@ -2051,8 +2068,17 @@ def session_start(map_name: str = 'Maps/Arrogance',
                     'client_source_matches_head': contract.get('source_matches_head'),
                 }}
     except Exception as exc:
-        return {'ok': False, 'error': f'{type(exc).__name__}: {exc}',
-                'option_errors': errors or None, 'archive': _archive_summary(archive)}
+        failure = {'ok': False, 'error': f'{type(exc).__name__}: {exc}',
+                   'option_errors': errors or None, 'archive': _archive_summary(archive)}
+        # A successful spawn may still fail during observation or identity setup.
+        # Only this call's newly launched client belongs to this cleanup path.
+        if started:
+            try:
+                failure['cleanup'] = a.stop()
+                failure['client_stopped'] = bool(failure['cleanup'].get('killed'))
+            except Exception as cleanup_error:
+                failure['cleanup_error'] = str(cleanup_error)
+        return failure
 
 
 @mcp.tool()

@@ -23,6 +23,7 @@
 #include "../lib/networkPacks/Component.h"
 
 class CGHeroInstance;
+struct BattleResult;
 struct Component;
 
 VCMI_LIB_NAMESPACE_BEGIN
@@ -35,6 +36,7 @@ public:
 	/// Start the bridge writing into `dir` (creates it if needed).
 	/// Safe to call before a game is loaded; the bridge reports "in_game": false until then.
 	static void start(const std::string & dir);
+	static void noteStackActivation();
 
 	/// Ask the bridge to start a normal single-player game from `mapName`
 	/// (e.g. "Maps/Arrogance").  Driven frame by frame on the GUI thread so that the
@@ -69,6 +71,7 @@ public:
 	/// already gone.  Called from BattleInterface::battleFinished before the result window.
 	static void noteBattleResult(int winner, int result, int mySide,
 	                             long long attackerLosses, long long defenderLosses);
+	static void writeBattleCasualties(const BattleResult & result);
 
 	/// Hero-to-hero exchange window (CExchangeWindow).  The server only accepts ArrangeStacks
 	/// between two armies while its CGarrisonDialogQuery for exactly that pair is active (heroes

@@ -270,6 +270,32 @@ DeepSeek Harness（DSH）：在它的 MCP 客户端配置里填同样的 stdio �
 
 生成的 `var/sim/battle-2.json` 是开局参数。将它读成 JSON 对象，传给 `session_start(map_name="BattleOnly", battle_only=对象)`，再用与整局相同的 MCP 工具指挥。相同种子便于比较起始阵容，战斗过程和结局仍会随指令变化。
 
+要让 DSH 换边，给同一份开局 JSON 指定 `player_color="red"`（默认进攻）或 `player_color="blue"`（防守）。核对启动返回的 `battle_side` 为 0 或 1。旧客户端需要重新构建。镜像复制进攻方的英雄、兵堆、法术和装备，仅支持野战。换边不交换开局槽位，也不保证先手或战斗随机数相同。
+
+下面的命令用内置简单策略验证真实客户端，从同一份文件各跑一场。评估 DSH 策略时通过 MCP 让 DSH 指挥。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py roll --seed 2 --mirror
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py auto --file var/sim/battle-2-mirror.json --side attacker
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py auto --file var/sim/battle-2-mirror.json --side defender
+```
+
+在远程桌面上省略 `--display-index` 即可离屏运行。一次跑一场，正常停止后恢复 VCMI 配置。`auto` 在 `var/runs/arena/` 下为每局单独保存开局、状态和 `summary.json`。退出码 0 表示结算、伤亡和清理检查通过，胜负见 `outcome`。伤亡价值按引擎记录的损失数量乘以兵种基础 AI 价值计算。带战术布阵的开局请用 MCP `battle_start()`。
+
+#### 两个玩家共用一场战斗（实验）
+
+在已登记的项目根目录启动两个 DSH 会话。使用已构建的最新 VCMI 客户端，保持 DSH 桌面端及本机的工作区归组插件运行。下面的命令会调用两份模型会话并产生相应的模型用量。
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py duel --seed 8 --mirror --stacks 3 --dsh
+```
+
+同一台机器只运行一个离屏客户端。红方进攻、蓝方防守，各自通过 `turn()` 等待本方行动，再用 `play(turn=编号, ...)` 下令。施法或士气触发后即使仍是同一兵堆，也要以新的行动编号为准。双方共用战场，各自读取自己的可选动作和法术。这是同机协作测试，两个会话仍处于同一 Windows 用户权限下。
+
+- `--stacks 3` 保留随机阵容的前三队，省略时为七队。可用 `--file 路径` 代替种子和生成参数，复用原始战场配置。
+- 省略 `--dsh` 时由调用者接入两个本地 MCP 玩家，使用控制台打印的两个命令分别启动红蓝方的 stdio 服务。请勿让两个玩家重复启动游戏。
+- 本实验支持无战术布阵的野战，未接入录像。控制台 `EVIDENCE` 目录中的 `groups.json`（DSH 模式）、`turns.jsonl`、`orders.jsonl` 和 `summary.json` 分别记录会话归组、行动视图、指令回执和双方结算。超时或会话中断不会判对手获胜。
+
 ### 工程结构
 
 ```text
@@ -655,6 +681,20 @@ After building VCMI, you can start directly on a battlefield. Generate the start
 ```
 
 Read `var/sim/battle-2.json` as a JSON object and pass it to `session_start(map_name="BattleOnly", battle_only=scenario)`. The regular battle tools then control the game. Reusing a seed gives you the same initial setup. Subsequent orders can change how the battle plays out.
+
+Use `roll --seed 2 --mirror` for a field battle with identical heroes, armies, spells and equipment. Replay `var/sim/battle-2-mirror.json` with MCP `player_color="red"` (attacker, default) or `player_color="blue"` (defender). Rebuild older clients before switching sides. Check `battle_side` for the actual seat, 0 or 1. The two slots retain their order. Initiative and combat randomness can still affect the outcome.
+
+For a scripted smoke test run `tools/battle_sim.py auto --file var/sim/battle-2-mirror.json --side defender`. DSH uses MCP for its own decisions. On remote desktops omit `--display-index` for off-screen placement. Run one client at a time. A normal stop restores VCMI settings. Exit code 0 indicates a verified settlement, matching casualties and successful cleanup. See `outcome` in the per-run `summary.json` under `var/runs/arena/` for victory or defeat. Loss values use the engine's casualty counts and base creature AI values. Use MCP `battle_start()` for tactics deployment.
+
+#### Two local players in one battle (experimental)
+
+```powershell
+.\.venv\Scripts\python.exe -X utf8 tools\battle_sim.py duel --seed 8 --mirror --stacks 3 --dsh
+```
+
+Rebuild the client first. Run this from the registered workspace root with the DSH desktop app and its local workspace registration plugin running. This starts two model sessions and consumes model usage for both. One off-screen VCMI client hosts the red attacker and blue defender. Each session calls `turn()` and submits a single `play(turn=..., ...)` order per activation. A new activation after a spell or morale bonus can belong to the same stack. The two local players share a Windows account and are intended for cooperative testing.
+
+The example keeps the first three stacks of a mirrored field battle. Omit `--stacks` for seven stacks, or use `--file` in place of the generation options. Omit `--dsh` to connect your own two local MCP clients using the printed stdio commands. The experiment excludes tactics deployment, siege battles and recording. Inspect `turns.jsonl`, `orders.jsonl` and `summary.json` in the printed evidence directory. A timeout or an agent disconnect never awards a win.
 
 ### Repository layout
 

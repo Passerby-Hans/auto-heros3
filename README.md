@@ -236,7 +236,8 @@ DeepSeek Harness（DSH）：在它的 MCP 客户端配置里填同样的 stdio �
 5. `game_act(action="end_turn")`、`game_act(action="build", args={"town": 0, "id": 8})`、
    `game_act(action="recruit", args={"town": 0, "level": 1, "amount": 12})` 等；每个动作返回 `status` 与证据。
 6. 出现决策点（升级/宝箱/战斗/结算）时先 `game_events()`；对话框用 `game_act(action="answer", args={"value": 0})` 应答。
-7. 战斗时先用 `battle_actions()` 读取合法目标，再调用 `battle_round(target=目标兵团ID, rounds=1)`。每次走一轮，可以根据敌方行动调整决策；连续执行可传 `rounds=1…10`。也可用 `game_act` 单步移动、攻击、防御或施法。
+7. 战斗时用 `battle_strategy()` 读取[通用战斗提示](agent/battle_strategy.md)。`battle_actions()` 显示当前兵堆的合法攻击。`battle_round(target=目标兵团ID, rounds=1)` 依指定目标推进，用 `allow_move`、`allow_defend` 和 `allow_retarget` 控制够不到时的行为。只有显式设置 `require_reachable=True` 才会逐队检查可达性，并在够不到时中断集火、返回可打目标。
+   - `battle_spell_preview(spell=法术ID)` 列出目标能否受效和范围内的敌我兵堆，可传 `x,y` 核查指定格。预览不会施法。用 `game_act` 单步移动、攻击、防御或施法。战后把带有证据、例外和验证条件的候选经验写入战斗记忆。
    - 终局读 `outcome` 和 `battle_result`。最后一次调用可以只收到结算，此时 `orders=[]`；正常败局也可以是 `status="completed"`、`ok=false`。已交付的同一份战果不会在回到地图后再次返回。
 8. 其他动作：`game_act(action="open_hero", args={"hero": 0})` 打开英雄装备界面（保持打开，便于观察/录屏）；
    冒险法术 `game_act(action="cast_spell", args={"hero": 0, "spell": <id>})`。
@@ -334,12 +335,14 @@ doc/                            工程文档 / HANDOVER / LOG（本地维护，�
 要复测战斗结算和录像，在已部署 VCMI、ffmpeg 和 legacy 游戏音频的机器上运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --rounds 3 --record --recording-backend legacy --display-index default
+.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --mirror --side defender --rounds 3 --record
 ```
 
-这条命令会打开屏外游戏窗口。结束后，按控制台的 `EVIDENCE` 路径找到录像和 `result.json`。其中记录了战果、会话关闭情况和进程检查结果。要试用另一种 legacy 抓窗方式，可以先设置 `$env:AUTO_HEROS3_LEGACY_GDI_BITMAP = 'dib'`。
+该自检在离屏时默认选 legacy 抓窗（GDI/DIB）和 disk 音频，显式选屏时默认用 libobs。`--recording-backend` 可以覆盖选择。查看控制台的 `EVIDENCE` 目录，里面有录像和 `result.json`，记录战果、双方损失、清理和录像检查。每段达到 20 秒后会抽查 8 帧游戏区，排除右侧文字更新造成的假象。
 
-更多实机用例由 `tools/run_live_audit.py` 依次运行。批次中的两项原生录像测试预设 SDL 显示索引 2，运行前请核对本机显示配置。
+**DSH 直接调用 MCP 录制时**，完全离屏的 libobs/WGC 可能只录到第一帧战场。请在启动该 MCP 进程前设置 `AUTO_HEROS3_AUDIO_DRIVER=disk`、`AUTO_HEROS3_LEGACY_GDI_BITMAP=dib`，再用 `recording_start(backend="legacy")`。已有会话的音频驱动无法在录制中途切换。直接调用 `recording_start()` 的默认后端仍为 libobs。
+
+更多实机用例由 `tools/run_live_audit.py` 依次运行。战斗和录像测试默认离屏运行，无需启用虚拟显示器。如需把游戏放在已连接的屏幕上，先用 `tools/display_probe.py` 查看当前 SDL 索引，再给单项测试传入 `--display-index`。这个选项不会更改 Windows 显示布局。
 
 ### 路线图
 
@@ -644,7 +647,8 @@ In your MCP client:
    `status` and evidence.
 6. On decision points (level-up/chest/battle/game-over) call `game_events()` first; answer dialogs with
    `game_act(action="answer", args={"value": 0})`.
-7. Use `battle_actions()` to inspect legal targets and pass the chosen stack ID to `battle_round(target=stack_id, rounds=1)`. One round per call leaves room to react to the enemy. You can batch 1–10 rounds or use `game_act` to move, attack, defend or cast a spell individually.
+7. Read the reusable playbook with `battle_strategy()`. Use `battle_actions()` to inspect legal attacks. With `battle_round(target=stack_id, rounds=1)`, choose movement, defense and retargeting through the corresponding options. Set `require_reachable=True` to check each stack and pause with a list of alternatives when it cannot attack the chosen target. This check is off by default.
+   - Use `battle_spell_preview(spell=id)` for target eligibility and friendly/enemy coverage, optionally supplying `x,y` to check a specific hex. The preview issues no cast. Use `game_act` for an individual move, attack, defense or cast. Record a candidate lesson with evidence, exceptions and a test for future battles.
    - Read `outcome` and `battle_result` for the final result. A call that receives only the result can return `orders=[]`. A normal defeat can return `status="completed"` with `ok=false`. Once `battle_round` delivers a result, later polls on the adventure map omit it.
 8. Other actions: `game_act(action="open_hero", args={"hero": 0})` opens the hero screen (left open for
    observation/recording); adventure spells: `game_act(action="cast_spell", args={"hero": 0, "spell": <id>})`.
@@ -734,12 +738,14 @@ Run the offline suite from the repository root. It uses an explicit list of test
 To check battle results and recording on a machine with VCMI, ffmpeg and legacy game audio installed, run:
 
 ```powershell
-.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --rounds 3 --record --recording-backend legacy --display-index default
+.\.venv\Scripts\python.exe -X utf8 tools\battle_round_livecheck.py --seed 2 --mirror --side defender --rounds 3 --record
 ```
 
-The command starts an off-screen game window. When it finishes, follow the `EVIDENCE` path to the recording and `result.json`, which contains the battle result, session shutdown details and process check. To try the alternative legacy capture mode, set `$env:AUTO_HEROS3_LEGACY_GDI_BITMAP = 'dib'` before running the command.
+The live check selects legacy GDI/DIB with disk audio off-screen and libobs on an explicitly selected display. Override this with `--recording-backend`. Follow the `EVIDENCE` path for the recording and `result.json`. Each clip of at least 20 seconds gets an eight-frame motion check within the game area, excluding the sidebar.
 
-For more live tests, `tools/run_live_audit.py` runs the suites in sequence. Two native recording tests in that batch use SDL display index 2, so check the local display configuration first.
+Direct MCP calls to `recording_start()` still default to libobs. Fully off-screen WGC can freeze on the first game frame. For DSH on a remote desktop set `AUTO_HEROS3_AUDIO_DRIVER=disk` and `AUTO_HEROS3_LEGACY_GDI_BITMAP=dib` in the MCP process environment before launch, then call `recording_start(backend="legacy")`. The audio driver is fixed at session start.
+
+For more live tests, `tools/run_live_audit.py` runs the suites in sequence. Battle and recording tests run off-screen by default and need no virtual display. To place the game on an active display, check its current SDL index with `tools/display_probe.py` and pass `--display-index` to the individual test. This option leaves the Windows display layout unchanged.
 
 ### Roadmap
 

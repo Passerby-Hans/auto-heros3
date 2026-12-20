@@ -1,7 +1,7 @@
 """Explicit LIVE MCP stdio recording acceptance; never part of offline runs.
 
 Requires --execute and a new output directory. Refuses existing VCMI processes.
-Uses existing display index 2 by default; does not configure displays or audio endpoints.
+Runs off-screen by default. Leaves display configuration and audio endpoints unchanged.
 An optional JSONL mailbox accepts individual controller requests; it never chooses
 game actions. No cheats, playback, automatic backend fallback, or default changes.
 """
@@ -230,6 +230,11 @@ def recording_arguments(args) -> dict:
     if args.max_segment_gb is not None:
         result["max_segment_gb"] = args.max_segment_gb
     return result
+
+
+def add_display_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--display-index", default="default",
+                        help="active SDL display index (omit or use default for off-screen placement)")
 
 
 def session_arguments(target: str, display_index: str) -> dict:
@@ -916,8 +921,7 @@ def main() -> int:
                         help="bounded repeated start/stop diagnostic, 1..30 recordings in one game")
     parser.add_argument("--control-requests", action="store_true",
                         help="accept explicit controller requests via out/control-requests.jsonl")
-    parser.add_argument("--display-index", default="2",
-                        help="existing display index, or 'default' to omit the session argument; never changes topology")
+    add_display_argument(parser)
     parser.add_argument("--require-rollover-reason", choices=("TIME", "SIZE"),
                         help="require an actual native rollover reason, not just multiple clips")
     parser.add_argument("--double-stop", action="store_true")

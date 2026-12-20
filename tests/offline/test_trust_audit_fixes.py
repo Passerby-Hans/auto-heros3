@@ -908,6 +908,24 @@ def _livecheck_main(record_data: dict, argv: list[str]) -> int:
         return runner.main()
 
 
+def test_display_selection() -> None:
+    # Exercise both CLIs together without starting a subprocess or touching a display.
+    for options, expected in [([], None), (['--display-index', '0'], 0)]:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
+                patch.object(batch.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1)) as child, \
+                patch.object(batch, '_wait_no_client', return_value=[]):
+            batch.main(['--battles', '1', '--out', tmp, *options])
+            command = child.call_args.args[0]
+            with patch.object(sys, 'argv', command[command.index(str(batch.LIVECHECK)):]), \
+                    patch.object(runner, 'run', new=AsyncMock(return_value={})) as launch:
+                runner.main()
+            check(f'batch and livecheck select display {expected!r}', launch.await_args.args[3] == expected)
+
+    suites = live_audit.specs('offline', ROOT / 'var' / 'offline')
+    check('live audit leaves display selection to the session default',
+          all('--display-index' not in item['argv'] for item in suites))
+
+
 def test_post_stdio_scan() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         ev = Path(tmp)
@@ -1421,6 +1439,7 @@ def main() -> int:
     test_unknown_defend_stops_round()
     test_recording_validation()
     test_recording_manifest_coverage()
+    test_display_selection()
     test_livecheck_verdicts()
     test_post_stdio_scan()
     test_batch_out_and_settlement()

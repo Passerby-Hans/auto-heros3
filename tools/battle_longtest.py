@@ -78,8 +78,9 @@ def _run_battle(seed: int, args: argparse.Namespace) -> dict:
     cmd = [sys.executable, '-X', 'utf8', str(LIVECHECK),
            '--seed', str(seed), '--grind', '--grind-army', args.grind_army,
            '--scale', str(args.scale), '--rounds', str(args.rounds),
-           '--max-calls', str(args.max_calls), '--max-seconds', str(args.max_seconds),
-           '--display-index', str(args.display_index)]
+           '--max-calls', str(args.max_calls), '--max-seconds', str(args.max_seconds)]
+    if args.display_index is not None:
+        cmd.extend(['--display-index', str(args.display_index)])
     if args.record:
         cmd.append('--record')
     crash_before = _crash_files()
@@ -162,8 +163,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--scale', type=int, default=2, help='stack amount multiplier for the roll')
     ap.add_argument('--grind-army', choices=('random', 'mix', 'tankmix', 'diamond'), default='random',
                     help='long-battle army preset (random = default, different every seed)')
-    ap.add_argument('--display-index', type=int, default=2,
-                    help='SDL display index (2 = the "VDD by MTT" virtual display)')
+    ap.add_argument('--display-index', type=int,
+                    help='active SDL display index (omit for off-screen placement)')
     ap.add_argument('--max-calls', type=int, default=60)
     ap.add_argument('--max-seconds', type=float, default=900.0,
                     help='wall-clock budget of the battle loop inside each battle')

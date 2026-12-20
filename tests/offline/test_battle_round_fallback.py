@@ -229,12 +229,25 @@ def test_battle_result_payload() -> None:
           and outcome.get('we_won') is False, str(outcome))
 
 
+def test_each_actor_checks_reachability() -> None:
+    sim = BattleSim(moves={1: [], 2: [[5, 5]]}, legal={1: {3}, 2: set()})
+    with Env() as env:
+        env.agent(sim)
+        result = M.battle_round(target=3, require_reachable=True)
+        check('F7 same focus is rechecked for the next actor',
+              result.get('interrupt', {}).get('reason') == 'focus_unreachable'
+              and sim.sent.count('battle_attack 3') == 1
+              and sim.sent.count('battle_actions') == 2
+              and not any(order.startswith(('battle_move', 'battle_defend')) for order in sim.sent))
+
+
 def main() -> int:
     test_helpers()
     test_move_fallback()
     test_defend_fallback()
     test_battle_result_payload()
     test_strict_mode()
+    test_each_actor_checks_reachability()
     test_multi_round()
     failed = [item for item in RESULTS if not item[1]]
     print(f'\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed')

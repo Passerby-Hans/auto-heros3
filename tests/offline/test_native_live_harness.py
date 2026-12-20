@@ -1,18 +1,25 @@
 """Pure harness/control/source-identity contracts; never starts native media or a game."""
 from __future__ import annotations
 
+import argparse
 import asyncio
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import battle_round_livecheck as runner
+
 sys.path.insert(0, str(ROOT / "platform/audio-protocol/python"))
 from make_test_framed import make_packet
 
@@ -73,10 +80,189 @@ class HarnessTests(unittest.TestCase):
         self.assertEqual(h.isolated_env(self.out)["AUTO_HEROS3_AUDIO_DRIVER"], "a3capture")
 
     def test_default_session_omits_display(self):
-        self.assertEqual(h.session_arguments("map", "default"), {"map_name": "map"})
+        parser = argparse.ArgumentParser()
+        h.add_display_argument(parser)
+        args = parser.parse_args([])
+        self.assertEqual(h.session_arguments("map", args.display_index), {"map_name": "map"})
 
     def test_existing_display_argument(self):
         self.assertEqual(h.session_arguments("map", "2"), {"map_name": "map", "display_index": 2})
+
+    def livecheck(self, *args, opening=1, ending=1, losses=2, recorder_states=(),
+                  fail_at=None, reject=None):
+        """Run the real CLI against a fake stdio session and isolated bridge files."""
+        state = self.out / "state"
+        state.mkdir()
+        seen = {}
+        self.calls = []
+        statuses = iter(recorder_states)
+
+        async def call(name, arguments):
+            self.calls.append(name)
+            seen[name] = arguments
+            if name == fail_at:
+                raise TimeoutError(name)
+            reply = {"ok": name != reject}
+            if name == "session_start":
+                reply["battle_side"] = opening
+            elif name == "recording_status":
+                reply["recording"] = next(statuses)
+            elif name == "battle_actions":
+                reply["targets"] = [{"id": 2}]
+            elif name == "battle_round":
+                result = {"ts": int(time.time() * 1000), "valid": True, "winner": ending,
+                          "my_side": ending, "we_won": True, "outcome": "victory", "result": 0,
+                          "result_name": "NORMAL", "attacker_losses": 2, "defender_losses": 0}
+                ledger = {"ts": result["ts"], "defender": [],
+                          "attacker": [{"creature": 1, "count": losses, "ai_value": 50}]}
+                h.write_json(state / "state.json", {"battle_result": result})
+                h.write_json(state / "battle_casualties.json", ledger)
+                reply.update(outcome="victory", battle_result=result)
+            return SimpleNamespace(structuredContent=reply)
+
+        session = SimpleNamespace(initialize=AsyncMock(), call_tool=call)
+        with (patch.object(sys, "argv", ["livecheck", *args]), redirect_stdout(io.StringIO()),
+              patch.object(runner, "ROOT", self.out), patch.object(runner, "tempfile") as tmp,
+              patch.object(runner.psutil, "Process"),
+              patch.object(runner, "_validate_recording", return_value={"ok": True}),
+              patch.object(runner, "_post_process_check", return_value={"ok": True}),
+              patch("mcp.client.stdio.stdio_client", return_value=nullcontext(())),
+              patch("mcp.client.session.ClientSession", return_value=nullcontext(session)),
+              patch.object(asyncio, "sleep", new=AsyncMock())):
+            tmp.mkdtemp.return_value = str(self.out)
+            rc = runner.main()
+        data = json.loads(next(self.out.glob("var/runs/*/result.json")).read_text(encoding="utf-8"))
+        return rc, seen, data
+
+    def test_recording_waits_for_mcp_recording_and_stops_before_session(self):
+        rc, _, data = self.livecheck("--record", "--side", "defender",
+                                     recorder_states=[False, True, True, False])
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["recording_active_before_orders"])
+        self.assertEqual(self.calls.count("recording_status"), 4)
+        self.assertEqual(self.calls[-3:], ["recording_stop", "recording_status", "session_stop"])
+
+    def test_recording_rejection_aborts_before_orders(self):
+        rc, seen, data = self.livecheck("--record", "--side", "defender", reject="recording_start")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["aborted"], "recording_start_failed")
+        self.assertNotIn("battle_actions", seen)
+        self.assertNotIn("recording_stop", seen)
+        self.assertEqual(self.calls[-1], "session_stop")
+
+    def test_lost_recording_during_preroll_aborts_before_orders(self):
+        rc, seen, data = self.livecheck("--record", "--side", "defender",
+                                       recorder_states=[True, False, False])
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(data["aborted"], "recording_lost_before_orders")
+        self.assertNotIn("battle_round", seen)
+        self.assertEqual(self.calls[-3:], ["recording_stop", "recording_status", "session_stop"])
+
+    def test_recording_is_stopped_when_battle_raises(self):
+        with self.assertRaisesRegex(TimeoutError, "battle_round"):
+            self.livecheck("--record", "--side", "defender", fail_at="battle_round",
+                           recorder_states=[True, True, False])
+        self.assertEqual(self.calls[-3:], ["recording_stop", "recording_status", "session_stop"])
+
+    def test_failed_stop_fails_even_if_clip_decodes(self):
+        rc, _, data = self.livecheck("--record", "--side", "defender", reject="recording_stop",
+                                     recorder_states=[True, True, False])
+        self.assertTrue(data["recording_validation"]["ok"])
+        self.assertNotEqual(rc, 0)
+
+    def test_recording_still_active_after_stop_is_a_failure(self):
+        rc, _, _ = self.livecheck("--record", "--side", "defender",
+                                  recorder_states=[True, True, True])
+        self.assertNotEqual(rc, 0)
+
+    def test_livecheck_offscreen_capture_selection(self):
+        env = {}
+        self.assertEqual(runner._recording_options(env, None, None), "legacy")
+        self.assertEqual(env["AUTO_HEROS3_AUDIO_DRIVER"], "disk")
+        self.assertEqual(env["AUTO_HEROS3_LEGACY_GDI_BITMAP"], "dib")
+        for display, backend in ((0, None), (None, "libobs")):
+            env = {}
+            self.assertEqual(runner._recording_options(env, display, backend), "libobs")
+            self.assertEqual(env, {})
+
+    def test_livecheck_mirror_defender(self):
+        rc, seen, data = self.livecheck("--mirror", "--side", "defender")
+        self.assertEqual(rc, 0)
+        start = seen["session_start"]
+        self.assertEqual(start["player_color"], "blue")
+        self.assertNotIn("display_index", start)
+        attacker, defender = start["battle_only"]["slots"]
+        self.assertEqual(attacker, defender)
+        self.assertEqual(data["scenario_sha256"], runner.bs.scenario_digest(start["battle_only"]))
+        self.assertEqual(data["settlement_summary"]["enemy_loss_value"], 100)
+
+    def test_livecheck_explicit_scenario_rejects_wrong_opening_before_orders(self):
+        path = self.out / "scenario.json"
+        scenario = runner.bs.roll_scenario(3)["scenario"]
+        path.write_text(json.dumps(scenario), encoding="utf-8-sig")
+        with patch.object(runner.bs, "roll_scenario", side_effect=AssertionError):
+            rc, seen, data = self.livecheck("--scenario", str(path))
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(seen["session_start"]["battle_only"], scenario)
+        self.assertEqual(seen["session_start"]["player_color"], "red")
+        self.assertEqual(data["aborted"], "side_mismatch")
+        self.assertEqual(set(seen), {"lease_acquire", "session_start", "session_stop"})
+
+    def test_livecheck_rejects_wrong_terminal_side(self):
+        rc, _, data = self.livecheck("--side", "defender", ending=0)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("settlement_error", data)
+
+    def test_livecheck_rejects_inconsistent_casualties(self):
+        rc, _, data = self.livecheck("--side", "defender", losses=1)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("settlement_error", data)
+
+    def test_livecheck_scenario_and_mirror_are_exclusive(self):
+        with (patch.object(sys, "argv", ["livecheck", "--scenario", "saved.json", "--mirror"]),
+              patch.object(runner, "run", new=AsyncMock()) as run, redirect_stderr(io.StringIO()),
+              self.assertRaises(SystemExit) as caught):
+            runner.main()
+        self.assertEqual(caught.exception.code, 2)
+        run.assert_not_called()
+
+    def test_livecheck_ignores_sidebar_and_compression_noise_on_both_backends(self):
+        clip = self.out / "clip.mp4"
+        clip.write_bytes(b"test")
+        probe = {"video": {"codec_name": "h264", "width": 1920, "height": 1080},
+                 "audio": {"codec_name": "aac"}, "duration": "90"}
+        manifests = [{"listed": [str(clip.resolve())]}]
+
+        def sample(index, moving):
+            # Vary the whole sidebar, a few luma levels across the game and one bright pixel.
+            bright = bytes([255 * (index % 2)])
+            row = bytes([100 + index % 4]) * 144 + bright * 48
+            frame = row * 108
+            count = 48 if moving else 1
+            return SimpleNamespace(returncode=0, stdout=bright * count + frame[count:])
+
+        for backend in ("libobs", "legacy"):
+            for moving in (False, True):
+                frames = [sample(i, moving) for i in range(8)]
+                with (self.subTest(backend=backend, moving=moving),
+                      patch.object(runner, "_ffprobe", return_value=probe),
+                      patch.object(runner, "_decode_errors", return_value={"exit": 0, "error_lines": 0}),
+                      patch.object(runner, "_validate_manifests", return_value=manifests),
+                      patch.object(runner, "_validate_legacy_segments", return_value=manifests),
+                      patch.object(runner.subprocess, "run", side_effect=frames) as extract):
+                    validation = runner._validate_recording(self.out, backend)
+                    self.assertEqual(extract.call_count, 8)
+                    self.assertEqual(validation["ok"], moving, validation["problems"])
+                    motion = validation["files"][0]["game_motion"]
+                    self.assertEqual(motion["status"], "changed" if moving else "frozen")
+
+    def test_livecheck_short_segment_and_missing_frame_are_distinct(self):
+        clip = self.out / "clip.mp4"
+        empty = SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        with patch.object(runner.subprocess, "run", return_value=empty) as extract:
+            self.assertEqual(runner._game_motion(clip, 5)["status"], "too_short")
+            extract.assert_not_called()
+            self.assertEqual(runner._game_motion(clip, 120)["status"], "error")
 
     def test_action_requires_request_id(self):
         with self.assertRaises(ValueError):

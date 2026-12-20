@@ -4903,7 +4903,8 @@ def _read_battle_actions(agent) -> dict:
 def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                  allow_auto_enter: bool = False, allow_retarget: bool = False,
                  allow_move: bool = True, allow_defend: bool = True,
-                 rounds: int = 1, thought: str | None = None) -> dict:
+                 rounds: int = 1, thought: str | None = None,
+                 require_reachable: bool = False) -> dict:
     """Let the model lead battle rounds: it picks `target`; the tool issues the matching order for
     every friendly stack that still has to act, and finishes the whole round without stopping on
     unreachable stacks.
@@ -4926,6 +4927,10 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     casualties) before deciding the next action.  Larger values batch several rounds inside one
     call; enemy actions in the middle then cannot be reacted to until the call returns (this is
     why a rounds=5 call once ended in a silent defeat).
+
+    require_reachable=True checks every acting stack against a fresh engine query. If the
+    requested focus is unavailable, return control with the alternatives before issuing an
+    attack, move or defend. The caller can explicitly choose a new target or an approach.
 
     Safety defaults are unchanged: it does NOT answer a query, does NOT auto-enter deployment and
     does NOT silently retarget; reaching such a decision point stops with status='interrupted'.
@@ -4969,6 +4974,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     interrupted = None
     battle_over = False
     saw_active_battle = False
+    closing_on_entry = False
     ended_state = None
     rounds_played = 0
     # Only used for agent-driven calls (thought provided): if a single battle_round(rounds=N)
@@ -4978,6 +4984,18 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
     baseline_ours = None
     deadline = time.time() + min(_BATTLE_ROUND_DEADLINE * rounds, 120.0)
     stall_since = None
+
+    def _awaiting_settlement(battle):
+        # VCMI removes dead stacks before closing the battle UI. During that interval
+        # active_stack can even be -1 (normally deployment). Stop issuing orders, but
+        # leave the outcome entirely to _claim_battle_settlement below.
+        stacks = battle.get('stacks')
+        # The last hit may have happened between calls. Keep round-zero deployment
+        # handling intact until a combat round or an actual order has been observed.
+        if not isinstance(stacks, list) or (not orders and not battle.get('round')):
+            return False
+        return not {0, 1}.issubset(stack.get('side') for stack in stacks
+                                   if isinstance(stack, dict))
 
     def _verify_landed(result, before_signature):
         """Poll the after-state briefly; report completed only when the battle really changed.
@@ -5030,9 +5048,14 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                                'error': f'{type(exc).__name__}: {exc}'}
                 break
             battle = st.get('battle') or {}
+            closing = _awaiting_settlement(battle)
+            if not saw_active_battle and battle.get('active') and closing:
+                # BattleOnly has a single settlement. The UI may still be closing
+                # when the caller first polls after the opponent's final attack.
+                closing_on_entry = getattr(getattr(agent, 'session', None), 'map_name', None) == 'BattleOnly'
             if battle.get('active'):
                 saw_active_battle = True
-            if not battle.get('active'):
+            if not battle.get('active') or closing:
                 ended_state = st
                 battle_over = True
                 break
@@ -5090,7 +5113,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
             usable = [enemy.get('id') for enemy in enemies]
             if target in usable:
                 chosen = target
-            elif allow_retarget:
+            elif allow_retarget and not require_reachable:
                 chosen = max(enemies, key=lambda stack: int(stack.get('count') or 0)).get('id')
             else:
                 interrupted = {'reason': 'retarget_required', 'target': target,
@@ -5107,8 +5130,22 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
             # directly (one read-only query) instead of sending N blind rejected attacks.
             chosen_attack = chosen
             legal_targets = []
-            if allow_retarget:
-                actions = _read_battle_actions(agent)
+            if require_reachable or allow_retarget:
+                if require_reachable:
+                    try:
+                        with _battle_actions_transaction():
+                            actions = _battle_actions_query(agent)
+                    except RuntimeError as exc:
+                        interrupted = {'reason': 'actions_unavailable', 'error': str(exc)}
+                        break
+                    if not actions.get('ok'):
+                        interrupted = {'reason': 'actions_unavailable', 'detail': actions}
+                        break
+                    if not actions.get('mine') or actions.get('active') != active_id:
+                        interrupted = {'reason': 'actor_changed', 'stack': active_id}
+                        break
+                else:
+                    actions = _read_battle_actions(agent)
                 for entry in actions.get('targets') or []:
                     if not isinstance(entry, dict):
                         continue
@@ -5118,6 +5155,10 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                                   if entry.get('id') == chosen), None)
                 if preferred is not None:
                     chosen_attack = chosen
+                elif require_reachable:
+                    interrupted = {'reason': 'focus_unreachable', 'stack': active_id,
+                                   'target': chosen, 'reachable': [entry['id'] for entry in legal_targets]}
+                    break
                 elif legal_targets:
                     chosen_attack = max(legal_targets,
                                         key=lambda entry: int(entry.get('count') or 0)).get('id')
@@ -5143,7 +5184,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                     break
                 time.sleep(0.4)
                 continue
-            if not landed and order_status == 'rejected' and allow_move:
+            if not require_reachable and not landed and order_status == 'rejected' and allow_move:
                 if not actions:
                     actions = _read_battle_actions(agent)
                 best = _best_move_hex(actions.get('move_hexes'), _enemy_hex(enemies, chosen))
@@ -5174,7 +5215,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                             break
                         time.sleep(0.4)
                         continue
-            if not landed and order_status == 'rejected' and allow_defend:
+            if not require_reachable and not landed and order_status == 'rejected' and allow_defend:
                 # War machines (ballista / ammo cart / first aid tent) cannot attack or move on
                 # their own turn; defending is the legal pass and lets the round continue.
                 try:
@@ -5306,7 +5347,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
             battle = st.get('battle') or {}
             if battle.get('active'):
                 saw_active_battle = True
-            if not battle.get('active'):
+            if not battle.get('active') or _awaiting_settlement(battle):
                 ended_state = st
                 battle_over = True
                 break
@@ -5333,11 +5374,21 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
         if not next_ready:
             interrupted = {'reason': 'next_round_timeout'}
             break
+    # In a single-round call the enemy can land the final blow after the handoff.
+    # Include this last observation in the same freshness and deduplication path.
     try:
-        st = agent.state(timeout=10)
+        st = agent.state(timeout=1 if battle_over else 10)
+        final_battle = st.get('battle')
+        if (saw_active_battle and interrupted is None and isinstance(final_battle, dict)
+                and (final_battle.get('active') is False or _awaiting_settlement(final_battle))):
+            battle_over = True
+            if not _battle_result(ended_state):
+                ended_state = st
         if st:
             _record_events(st)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if interrupted is None and _battle_finished_error(exc):
+            battle_over = True
         st = {}
     battle_outcome = None
     if battle_over:
@@ -5352,7 +5403,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                 except Exception:  # noqa: BLE001 - unreadable settlement is not a victory/defeat
                     raw = None
             battle_outcome = _claim_battle_settlement(
-                raw, agent, run, int(call_started_ms) if saw_active_battle else None)
+                raw, agent, run, int(call_started_ms) if saw_active_battle and not closing_on_entry else None)
             if battle_outcome or attempt + 1 == attempts:
                 break
             time.sleep(0.2)
@@ -5362,7 +5413,7 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
               'transient_retries': transient_retries,
               'rounds_played': rounds_played,
               'thought': thought_text or None,
-              'battle': _battle_summary(st)}
+              'battle': None if battle_outcome else _battle_summary(st)}
     if battle_outcome:
         result['battle_result'] = battle_outcome
         result['outcome'] = battle_outcome.get('outcome')
@@ -5391,7 +5442,8 @@ def battle_round(target: int | None = None, allow_auto_answer: bool = False,
                              ('submitted' if landed_count else 'idle')))
     if battle_outcome and not orders and interrupted is None:
         result.update(status='completed', settlement_only=True,
-                      settled_between_calls=not saw_active_battle)
+                      settled_between_calls=(not saw_active_battle or
+                                             battle_outcome['ts'] < int(call_started_ms)))
     _battle_round_record(round_guard, target, orders, result.get('status'), unknown,
                          interrupted, run)
     return result
@@ -5424,12 +5476,13 @@ def _battle_actions_transaction():
             yield
 
 
-def _battle_actions_query(agent) -> dict:
+def _battle_actions_query(agent, preview_spell: int | None = None) -> dict:
     """One complete battle_actions query under `_BATTLE_ACTIONS_LOCK` (F5)."""
     path = _dir() / 'battle_actions.json'
     before = _battle_cache_stamp(path)
     try:
-        res = agent.execute('battle_actions', verify=None, result_timeout=10)
+        command = 'battle_actions' if preview_spell is None else f'battle_actions {preview_spell}'
+        res = agent.execute(command, verify=None, result_timeout=10)
     except Exception as exc:
         return {'ok': False, 'error': f'battle_actions failed: {exc}'}
     line = str(getattr(res, 'line', '') or '')
@@ -5479,6 +5532,48 @@ def _battle_actions_query(agent) -> dict:
 
 
 @mcp.tool()
+def battle_strategy() -> str:
+    """Reusable battle decision and post-battle reflection prompt for DSH players."""
+    return (ROOT / 'agent' / 'battle_strategy.md').read_text(encoding='utf-8')
+
+
+@mcp.tool()
+def battle_spell_preview(spell: int, x: int | None = None, y: int | None = None) -> dict:
+    """Preview a held spell with live engine rules. Unit options list eligibility/receptivity.
+    Area options give representative centers, affected enemy and friendly IDs (including empty
+    centers). Supply x and y to check a specific center. Coverage is not guaranteed damage.
+    """
+    if type(spell) is not int or spell < 0:
+        return {'ok': False, 'error': 'invalid spell id'}
+    if (x is None) != (y is None) or (x is not None and (type(x) is not int or type(y) is not int)):
+        return {'ok': False, 'error': 'provide both integer coordinates or neither'}
+    actions = _live_battle_actions(spell)
+    if not actions.get('ok'):
+        return actions
+    item = next((s for s in actions.get('spells', []) if s['id'] == spell), None)
+    if not item or not item.get('can_cast') or 'options' not in item:
+        return {'ok': False, 'error': (item or {}).get('reason') or 'preview_unavailable',
+                'active': actions.get('active')}
+    enemy_ids = {target['id'] for target in actions['targets']}
+    options = []
+    seen = set()
+    selected = None
+    for row in item['options']:
+        affected = set(row['affected'])
+        option = {k: v for k, v in row.items() if k != 'affected'}
+        option['enemies'] = sorted(affected & enemy_ids)
+        option['allies'] = sorted(affected - enemy_ids)
+        if x is not None and option['hex'] == [x, y]:
+            selected = option
+        key = frozenset(affected)
+        if item['target_kind'] != 'hex' or key not in seen:
+            options.append(option)
+            seen.add(key)
+    return {'ok': True, 'spell': spell, 'active': actions['active'],
+            'kind': item['target_kind'], 'options': options, 'selected_hex': selected}
+
+
+@mcp.tool()
 def battle_actions() -> dict:
     """Report the currently legal battle options for the active stack (read-only).
 
@@ -5492,7 +5587,12 @@ def battle_actions() -> dict:
     casts_used and `spells` lists every known battle spell with engine-provided cost, can_cast
     and target_kind ('none' | 'unit' | 'hex'); cast one with battle_cast_spell(spell=...,
     stack=<unit> for target_kind 'unit', x/y for target_kind 'hex', omitted for 'none').
+    battle_spell_preview can report target-specific immunity and area coverage.
     """
+    return _live_battle_actions()
+
+
+def _live_battle_actions(preview_spell: int | None = None) -> dict:
     st, error = _state_or_error()
     if error:
         return {'ok': False, 'error': error}
@@ -5504,7 +5604,7 @@ def battle_actions() -> dict:
     # process (no lease) must not replace the cache between this query's reply and its read.
     try:
         with _battle_actions_transaction():
-            return _battle_actions_query(agent)
+            return _battle_actions_query(agent, preview_spell)
     except RuntimeError as exc:
         return {'ok': False, 'status': 'lock_busy',
                 'error': f'battle_actions shared cache lock unavailable: {exc}',
@@ -8043,9 +8143,10 @@ def recording_start(fps: int = 60, height: int = 1080, crf: int = 10,
     Native uses fixed 8 Mbps CBR and accepts only the compatibility defaults
     fps=60, height=1080, crf=10; native crf=10 is not a near-lossless CRF claim.
     Frames are streamed straight into the encoder - no intermediate files to clean up.
-    backend='libobs' is the default native path. Manual fallback: set
-    AUTO_HEROS3_AUDIO_DRIVER=disk and restart
-    the session before using backend='legacy'.
+    backend='libobs' is the native default. Fully off-screen WGC capture may freeze
+    the game while the overlay continues updating. For remote off-screen recording
+    set AUTO_HEROS3_AUDIO_DRIVER=disk and AUTO_HEROS3_LEGACY_GDI_BITMAP=dib in
+    the MCP environment before session_start, then use backend='legacy'.
     Live session a3capture uses shared_memory; the framed file identifies its capture.
     An explicit audio_framed diagnostic defaults to file transport. There is no
     automatic fallback from shared_memory to file when the live transport fails.

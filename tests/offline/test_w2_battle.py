@@ -9,6 +9,8 @@ Covered:
   Z2  approach verifier: active stack hex changed -> completed
   R1  battle_round: a bridge REFUSAL (cannot_attack) interrupts the round, no silent approach,
       no retry loop
+  R2  the last stack can disappear before the result window opens; only a fresh, matching
+      settlement may close the round, including after a single-round handoff
   A1  battle_actions() returns the read-only legal-action dump
   S1  source guards: the bridge uses engine legality queries (battleCanAttackUnit /
       battleCanAttackHex / battleCanShoot), has no silent move inside battle_attack, and
@@ -20,13 +22,17 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools'))
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mcp_server_v2 as M  # noqa: E402
+from vcmi_agent import StaleStateError  # noqa: E402
 from test_action_contract import (  # noqa: E402
     Env, FakeAgent, bridge_err, bridge_ok, bridge_unknown, state,
 )
@@ -156,6 +162,87 @@ def test_battle_round_refusal() -> None:
         check('R1c interrupt lists a legal-action hint',
               'battle_actions' in str((res.get('interrupt') or {}).get('hint')),
               str((res.get('interrupt') or {}).get('hint')))
+
+
+def test_battle_round_settlement_window() -> None:
+    # The battle UI is still active but the final enemy is no longer in battleGetStacks().
+    closing = battle_state(active_stack=-1)
+    closing['battle']['stacks'].pop()
+    ended = StaleStateError('in_game=false')
+    for phase in ('last_stack', 'enemy_handoff', 'between_rounds', 'adventure'):
+        with Env() as env, patch('time.sleep', lambda _: None):
+            win = phase != 'enemy_handoff'
+            receipt = {'valid': True, 'outcome': 'victory' if win else 'defeat',
+                       'my_side': 0, 'winner': 0 if win else 1, 'we_won': win}
+            terminal = {'in_game': False, 'ts': 23, 'battle_result': receipt}
+            after = closing if phase == 'last_stack' else battle_state(active_stack=2)
+            last = dict(state(), battle_result=receipt) if phase == 'adventure' else ended
+            transition = closing if phase in ('last_stack', 'between_rounds') else last
+            frames = [battle_state(), after, after, transition, last]
+            fake = env.agent(FakeAgent(frames, on_execute=lambda _: receipt.update(
+                ts=int(time.time() * 1000))))
+            raw = iter([closing, terminal])
+            fake.raw_state = lambda timeout: None if phase == 'adventure' else next(raw, terminal)
+            first = M.battle_round(target=2, allow_auto_enter=True,
+                                   rounds=2 if phase == 'between_rounds' else 1)
+            second = M.battle_round(target=2)
+            check(f'R2 {phase}: final receipt survives the transition and is delivered once',
+                  first.get('battle_result') == receipt and first.get('completed') == 1
+                  and first.get('battle') is None and not second.get('battle_result')
+                  and fake.sent == ['battle_attack 2'], str(first)[:180])
+
+    with Env() as env, patch('time.sleep', lambda _: None):
+        late = battle_state(active_stack=-1)
+        late['battle'].update(round=3, my_side=-1)
+        late['battle']['stacks'].pop(0)
+        fake = env.agent(FakeAgent([late, ended]))
+        fake.raw_state = lambda timeout: {
+            'in_game': False, 'ts': 35, 'battle_result': {
+                'valid': True, 'outcome': 'defeat', 'winner': 1, 'my_side': 0,
+                'we_won': False, 'ts': int(time.time() * 1000)}}
+        res = M.battle_round(target=2, allow_auto_enter=True)
+        check('R2 last friendly stack lost between calls is not a new deployment',
+              res.get('settlement_only') and res.get('outcome') == 'defeat'
+              and not fake.sent, str(res)[:160])
+
+    for mode in ('BattleOnly', 'Maps/Arrogance'):
+        with Env() as env, patch('time.sleep', lambda _: None):
+            late = battle_state(active_stack=-1)
+            late['battle'].update(round=3)
+            late['battle']['stacks'].pop(0)
+            receipt = {'valid': True, 'outcome': 'defeat', 'winner': 1, 'my_side': 0,
+                       'we_won': False, 'ts': int(time.time() * 1000) - 300}
+            late['battle_result'] = receipt
+            fake = env.agent(FakeAgent([late, ended]))
+            fake.session = SimpleNamespace(session_id='current', map_name=mode,
+                                           client_create_time=time.time() - 60)
+            fake.raw_state = lambda timeout: {'in_game': False, 'battle_result': receipt}
+            first = M.battle_round(target=2)
+            second = M.battle_round(target=2)
+            expected = mode == 'BattleOnly'
+            check(f'R2 {mode}: only one-shot battles may accept a prior receipt in the closing UI',
+                  bool(first.get('settled_between_calls')) == expected
+                  and first.get('battle_result') == (receipt if expected else None)
+                  and not second.get('battle_result') and not fake.sent)
+
+    for kind in ('missing', 'previous_battle', 'other_session'):
+        with Env() as env, patch('time.sleep', lambda _: None):
+            (M._dir() / 'state_epoch.json').write_text(json.dumps({'started_at': time.time() - 60}))
+            stale = {'valid': True, 'outcome': 'victory', 'ts': int(time.time() * 1000) - 1000}
+            raw = {'in_game': False, 'ts': 23}
+            if kind != 'missing':
+                raw['battle_result'] = stale
+            if kind == 'other_session':
+                raw['session_id'] = 'foreign'
+            fake = env.agent(FakeAgent([battle_state(), closing],
+                                       on_execute=lambda _: stale.update(ts=int(time.time() * 1000))
+                                       if kind == 'other_session' else None))
+            fake.session = SimpleNamespace(session_id='current')
+            fake.raw_state = lambda timeout: raw
+            res = M.battle_round(target=2, allow_auto_enter=True)
+            check(f'R2 {kind}: an empty enemy list alone cannot establish victory',
+                  'battle_result' not in res and 'outcome' not in res
+                  and fake.sent == ['battle_attack 2'], str(res)[:180])
 
 
 # ------------------------------------------------------------------ A: battle_actions tool
@@ -297,6 +384,7 @@ def main() -> int:
     test_attack_verifier()
     test_approach_verifier()
     test_battle_round_refusal()
+    test_battle_round_settlement_window()
     test_battle_actions_tool()
     test_end_turn_battle_gate()
     test_bridge_source_guards()

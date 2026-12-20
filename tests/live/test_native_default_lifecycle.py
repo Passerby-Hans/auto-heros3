@@ -228,7 +228,7 @@ def main():
     parser.add_argument('out', type=Path)
     parser.add_argument('--execute', action='store_true')
     parser.add_argument('--seconds', type=int, default=8)
-    parser.add_argument('--display-index', default='2')
+    H.add_display_argument(parser)
     parser.add_argument('--save', type=Path)
     args = parser.parse_args()
     if not args.execute:

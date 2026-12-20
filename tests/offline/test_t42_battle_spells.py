@@ -184,10 +184,49 @@ def test_normal_cast_unaffected() -> None:
               fake.sent == ['battle_cast_spell 54 hex 5 5'], str(fake.sent))
 
 
+def test_area_preview() -> None:
+    with T.Env() as env:
+        fake = env.agent(T.FakeAgent([T.state()]))
+        result = M.battle_spell_preview(20)
+        check('T42-D0 no preview command outside combat',
+              result.get('error') == 'no active battle' and not fake.sent)
+
+    with T.Env() as env:
+        options = [{'hex': pos, 'legal': True, 'affected': [3, 1]} for pos in ([5, 5], [6, 5])]
+        payload = {'active': 1, 'mine': True, 'targets': [{'id': 3}],
+                   'spells': [{'id': 20, 'can_cast': True, 'target_kind': 'hex', 'options': options}]}
+        def write_preview(line: str) -> None:
+            if line == 'battle_actions 20':
+                (env.root / 'state' / 'battle_actions.json').write_text(json.dumps(payload), encoding='utf8')
+        fake = env.agent(T.FakeAgent([battle_state()], results=[T.bridge_ok(1, 'battle_actions')],
+                                     on_execute=write_preview))
+        result = M.battle_spell_preview(20, x=6, y=5)
+        selected = result.get('selected_hex') or {}
+        check('T42-D1 equivalent centers collapse, exact requested center survives',
+              len(result.get('options', [])) == 1 and selected.get('hex') == [6, 5])
+        check('T42-D2 preview is read-only and separates friendly fire',
+              fake.sent == ['battle_actions 20'] and selected.get('allies') == [1]
+              and selected.get('enemies') == [3])
+
+    with T.Env() as env:
+        immune = {'unit': 3, 'hex': [4, 5], 'legal': False, 'receptive': False, 'affected': []}
+        payload = {'active': 1, 'mine': True, 'targets': [{'id': 3}],
+                   'spells': [{'id': 17, 'can_cast': True, 'target_kind': 'unit', 'options': [immune]}]}
+        fake = env.agent(T.FakeAgent([battle_state()], results=[T.bridge_ok(1, 'battle_actions')],
+                                     on_execute=lambda _: (env.root / 'state' / 'battle_actions.json')
+                                     .write_text(json.dumps(payload), encoding='utf8')))
+        result = M.battle_spell_preview(17)
+        check('T42-D3 immune units remain visible without an implied hit',
+              fake.sent == ['battle_actions 17'] and result.get('options') == [
+                  {'unit': 3, 'hex': [4, 5], 'legal': False, 'receptive': False,
+                   'enemies': [], 'allies': []}])
+
+
 def main() -> int:
     test_two_stage_refusal()
     test_battle_actions_passthrough()
     test_normal_cast_unaffected()
+    test_area_preview()
     failed = [item for item in RESULTS if not item[1]]
     print(f'\n{len(RESULTS) - len(failed)}/{len(RESULTS)} checks passed')
     return 0 if not failed else 1

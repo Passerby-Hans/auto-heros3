@@ -1,18 +1,19 @@
 # -*- coding: utf-8 -*-
 """Live check for battle_round auto-fallback + multi-round play (fresh MCP server over stdio).
 
-Spawns an isolated MCP server (temporary state/saves dirs), starts a rolled battle-only game on
-the virtual display, then leads the battle only through ``battle_round(..., rounds=N)`` calls and
+Spawns an isolated MCP server (temporary state/saves dirs), starts a rolled battle-only game
+off-screen by default, then leads the battle through ``battle_round(..., rounds=N)`` calls and
 records how many MCP calls were needed.
 
 With ``--record`` it also starts the overlay recorder before the first battle action and stops it
-after the battle ends, then validates the produced mp4 (size / duration / full decode) and the
-recorder manifest — that is the "battle-only + VDD + recording_start/stop" integration smoke.
+after the battle ends, then validates the produced mp4 (size / duration / full decode / game motion) and the
+recorder manifest. An explicit display index selects an already active SDL display.
 
 Usage::
 
-    python tools/battle_round_livecheck.py --seed 2 --rounds 3 --display-index 2
-    python tools/battle_round_livecheck.py --seed 5 --rounds 3 --display-index 2 --record
+    python tools/battle_round_livecheck.py --seed 2 --rounds 3
+    python tools/battle_round_livecheck.py --seed 2 --mirror --side defender
+    python tools/battle_round_livecheck.py --seed 5 --rounds 3 --record
     python tools/battle_round_livecheck.py --seed 2 --record --recording-backend legacy --display-index default
 """
 from __future__ import annotations
@@ -22,7 +23,7 @@ import asyncio
 from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime
 import json
-import pathlib
+import math
 import os
 import re
 import shutil
@@ -111,6 +112,38 @@ def _decode_errors(path: Path) -> dict:
     errors = [line for line in (out.stderr or '').splitlines() if line.strip()]
     return {'exit': out.returncode, 'error_lines': len(errors),
             'error_sample': errors[:5]}
+
+
+def _game_motion(path: Path, duration: float) -> dict:
+    """Sparse seeks into a battle clip, ignoring the independently animated sidebar."""
+    if not math.isfinite(duration) or duration <= 0:
+        return {'status': 'error', 'error': 'invalid duration'}
+    if duration < 20:
+        # A short segment can contain only the recorder warm-up or the settlement screen.
+        return {'status': 'too_short', 'samples': 0}
+    previous = None
+    peak = 0
+    for index in range(1, 9):
+        # Seek before opening the input. Avoid startup/closing frames and a second full decode.
+        try:
+            out = subprocess.run(
+                ['ffmpeg', '-nostdin', '-v', 'error', '-xerror', '-threads', '2',
+                 '-ss', f'{duration * index / 9:.3f}', '-i', str(path), '-map', '0:v:0',
+                 '-vf', 'scale=192:108:flags=area,format=gray', '-frames:v', '1',
+                 '-f', 'rawvideo', 'pipe:1'], capture_output=True, timeout=20)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return {'status': 'error', 'error': str(exc)}
+        if out.returncode or len(out.stdout) != 192 * 108:
+            detail = out.stderr.decode('utf-8', errors='replace').strip()[:200]
+            return {'status': 'error', 'error': f'sample {index}: {detail or "missing frame"}'}
+        # The game occupies 144 columns. Leave a margin for resampling at the panel edge.
+        game = b''.join(out.stdout[y:y + 140] for y in range(0, 192 * 108, 192))
+        if previous is not None:
+            # Ignore codec jitter and isolated outliers in the downsampled luminance.
+            peak = max(peak, sum(abs(a - b) >= 12 for a, b in zip(previous, game)))
+        previous = game
+    return {'status': 'changed' if peak >= 16 else 'frozen',
+            'samples': 8, 'max_changed_pixels': peak}
 
 
 def _sha256_file(path: Path) -> str:
@@ -275,6 +308,12 @@ def _validate_recording(ev: Path, backend: str = 'libobs') -> dict:
         entry['decode'] = _decode_errors(path)
         entry['sha256'] = _sha256_file(path)
         entry['problems'] = _file_issues(path, entry)
+        if not entry['problems']:
+            motion = entry['game_motion'] = _game_motion(path, float(entry['duration']))
+            if motion['status'] == 'frozen':
+                entry['problems'].append('game area appears frozen across sampled frames')
+            elif motion['status'] == 'error':
+                entry['problems'].append(f'game frame sampling failed: {motion["error"]}')
         validation['files'].append(entry)
     validate = _validate_legacy_segments if backend == 'legacy' else _validate_manifests
     validation['manifests'] = validate(ev, validation['files'])
@@ -366,13 +405,47 @@ def _save_after_stdio(ev: Path, data: dict, started: float):
         print('EVIDENCE', ev, flush=True)
 
 
+def _recording_options(env: dict, display_index: int | None, backend: str | None) -> str:
+    """Choose the capture path before launching the client and binding its audio sink."""
+    # Fully off-screen WGC can repeat its first image while the overlay keeps updating.
+    selected = backend or ('legacy' if display_index is None else 'libobs')
+    if selected == 'legacy':
+        env['AUTO_HEROS3_AUDIO_DRIVER'] = 'disk'
+        env.setdefault('AUTO_HEROS3_LEGACY_GDI_BITMAP', 'dib')
+    return selected
+
+
+def _recording_state(reply: dict | None) -> bool | None:
+    """Distinguish a confirmed stop from an unreadable or failed status request."""
+    if not reply or reply.get('ok') is not True:
+        return None
+    status = reply.get('recording')
+    return status if type(status) is bool else None
+
+
 async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
               record: bool, grind: bool, grind_army: str, scale: int,
               max_seconds: float, scenario_path: str | None = None,
-              recording_backend: str | None = None) -> dict:
+              recording_backend: str | None = None, side: str = 'attacker',
+              mirror: bool = False) -> dict:
     from mcp import StdioServerParameters
     from mcp.client.session import ClientSession
     from mcp.client.stdio import stdio_client
+
+    player = bs.SIDES.index(side)
+    if scenario_path is not None:
+        if mirror:
+            raise ValueError('--scenario and --mirror are mutually exclusive')
+        scenario = json.loads(Path(scenario_path).read_text(encoding='utf-8-sig'))
+        meta = {'source': str(scenario_path)}
+        summary = str(scenario_path)
+    else:
+        roll = bs.roll_scenario(seed, grind=grind, grind_army=grind_army, scale=scale,
+                                mirror=mirror)
+        scenario, meta = roll['scenario'], roll['meta']
+        summary = bs.format_summary(roll)
+    bs.validate_scenario(scenario)
+    meta = dict(meta, scenario_sha256=bs.scenario_digest(scenario))
 
     stamp = time.strftime('%Y%m%d-%H%M%S')
     tag = f'battle-round-livecheck-{stamp}-seed{seed}'
@@ -385,19 +458,11 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
         ev.mkdir(parents=True)
     except FileExistsError:
         ev = Path(tempfile.mkdtemp(prefix=tag + '-', dir=ev.parent))
-    roll = bs.roll_scenario(seed, grind=grind, grind_army=grind_army, scale=scale)
-    scenario = roll['scenario']
-    if scenario_path:
-        scenario = json.loads(pathlib.Path(scenario_path).read_text(encoding='utf-8'))
-        roll = {'scenario': scenario, 'meta': {'source': scenario_path}}
     (ev / 'scenario.json').write_text(json.dumps(scenario, ensure_ascii=False, indent=1),
                                       encoding='utf-8')
-    (ev / 'meta.json').write_text(json.dumps(roll['meta'], ensure_ascii=False, indent=1),
+    (ev / 'meta.json').write_text(json.dumps(meta, ensure_ascii=False, indent=1),
                                   encoding='utf-8')
-    try:
-        (ev / 'summary.txt').write_text(bs.format_summary(roll) + '\n', encoding='utf-8')
-    except Exception:  # noqa: BLE001 - custom scenario has no roll meta
-        (ev / 'summary.txt').write_text(str(scenario_path or ''), encoding='utf-8')
+    (ev / 'summary.txt').write_text(summary + '\n', encoding='utf-8')
     rec_dir = ev / 'rec'
     rec_dir.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.mkdtemp(prefix='battle-round-livecheck-')
@@ -407,8 +472,7 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
         # a faster enemy acts and the clip begins with dead units.  The bridge/server hook is
         # inert unless this env is set.
         env.setdefault('AUTO_HEROS3_BATTLE_START_GRACE_MS', '12000')
-        if recording_backend == 'legacy':
-            env['AUTO_HEROS3_AUDIO_DRIVER'] = 'disk'
+        recording_backend = _recording_options(env, display_index, recording_backend)
     env.update({
         'PYTHONIOENCODING': 'utf8',
         'AUTO_HEROS3_STATE_DIR': str(Path(tmp) / 'state'),
@@ -419,7 +483,9 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
     params = StdioServerParameters(command=sys.executable,
                                    args=['-X', 'utf8', str(ROOT / 'tools' / 'mcp_server_v2.py')],
                                    env=env, cwd=str(ROOT))
-    record_data: dict = {'schema_version': 2, 'seed': seed, 'rounds_param': rounds, 'calls': [],
+    record_data: dict = {'schema_version': 3, 'seed': seed, 'rounds_param': rounds, 'calls': [],
+                         'side': side, 'mirror': mirror,
+                         'scenario_sha256': meta['scenario_sha256'],
                          'display_index': display_index, 'grind': grind,
                          'grind_army': grind_army if grind else None, 'scale': scale,
                          'record': record, 'recording_backend': recording_backend if record else None,
@@ -437,6 +503,20 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
             record_data['session_stop'] = await call('session_stop', {}, 120)
         except Exception as exc:
             record_data['session_stop'] = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+
+    async def stop_recording() -> None:
+        # Registered before the start RPC in case its reply is lost. Each run owns
+        # an isolated state directory. An explicit rejection acquired no recorder.
+        if record_data.get('recording_start', {}).get('ok') is False:
+            return
+        try:
+            record_data['recording_stop'] = await call('recording_stop', {}, 600)
+        except Exception as exc:
+            record_data['recording_stop'] = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+        try:
+            record_data['recording_status_after_stop'] = await call('recording_status', {}, 60)
+        except Exception:
+            record_data['recording_status_after_stop'] = None
 
     with _save_after_stdio(ev, record_data, t0) as stdio_processes:
         parent = psutil.Process()
@@ -457,17 +537,22 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
                     pass
             lease = _payload(await asyncio.wait_for(session.call_tool('lease_acquire', {}), 30))
             record_data['lease'] = {k: lease.get(k) for k in ('ok', 'error')}
-            session_args = {'map_name': 'BattleOnly', 'battle_only': scenario}
+            session_args = {'map_name': 'BattleOnly', 'battle_only': scenario,
+                            'player_color': ('red', 'blue')[player]}
             if display_index is not None:
                 session_args['display_index'] = display_index
             record_data['start'] = await call('session_start', session_args, 180)
             record_data['start'] = {k: record_data['start'].get(k) for k in
-                                    ('ok', 'session', 'day', 'offscreen', 'error')}
-            if record_data['start'].get('ok') is not True:
+                                    ('ok', 'session', 'day', 'offscreen', 'battle_side', 'error')}
+            # session_start reports the player from the first live state, not the requested slot.
+            observed = record_data['start']['battle_side']
+            started = record_data['start']['ok'] is True
+            if not started or type(observed) is not int or observed != player:
                 # P2-1: a failed start must fail FAST.  Continuing into recording_start /
                 # battle_actions / recording_stop used to burn the 600 s stop timeout and several
                 # poll loops before reporting zero calls (observed 680 s wall on 2026-12-03).
-                record_data.update({'aborted': 'session_start_failed', 'calls_total': 0,
+                record_data.update({'aborted': 'side_mismatch' if started else 'session_start_failed',
+                                    'calls_total': 0,
                                     'battle_seconds': 0.0, 'state_battle_result': None,
                                     'final_status': None, 'target': None})
                 return record_data
@@ -475,27 +560,38 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
                 record_args = {'fps': 60, 'height': 1080, 'crf': 10}
                 if recording_backend:
                     record_args['backend'] = recording_backend
+                # Exit stacks unwind in reverse, so stop encoding before closing VCMI.
+                stack.push_async_callback(stop_recording)
                 record_data['recording_start'] = await call('recording_start', record_args, 180)
+                if record_data['recording_start'].get('ok') is not True:
+                    record_data['aborted'] = 'recording_start_failed'
+                    return record_data
                 # The native recorder needs a few seconds to open the window, negotiate the
                 # capture source and start the encoder.  Issuing the first battle orders during
                 # that window produced clips that began after the opening moves (user report:
                 # "开始就是移动过的").  Wait until the recorder reports active, then keep a
                 # visible pre-roll so the first frame shows the initial formation.
-                recording_active = False
+                record_data['recording_active_before_orders'] = False
+                deadline = time.monotonic() + 30
                 for _ in range(60):
-                    try:
-                        st = await call('recording_status', {}, 30)
-                    except Exception:  # noqa: BLE001
-                        st = {}
-                    inner = st.get('status') if isinstance(st.get('status'), dict) else st
-                    recording_active = bool(inner.get('active'))
-                    if recording_active:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        record_data['aborted'] = 'recording_not_ready'
+                        return record_data
+                    st = await call('recording_status', {}, remaining)
+                    if _recording_state(st) is True:
                         break
                     await asyncio.sleep(0.5)
-                record_data['recording_active_before_orders'] = recording_active
+                else:
+                    record_data['aborted'] = 'recording_not_ready'
+                    return record_data
                 await asyncio.sleep(6.0)
-                record_data['recording_status_after_start'] = await call('recording_status', {},
-                                                                         60)
+                status = await call('recording_status', {}, 60)
+                record_data['recording_status_after_start'] = status
+                if _recording_state(status) is not True:
+                    record_data['aborted'] = 'recording_lost_before_orders'
+                    return record_data
+                record_data['recording_active_before_orders'] = True
             target = None
             for _ in range(60):
                 try:
@@ -552,12 +648,20 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
                     break
             record_data['calls_total'] = len(record_data['calls'])
             record_data['battle_seconds'] = round(time.time() - t0, 1)
+            state_dir = Path(record_data['state_dir'])
+            record_data['state_battle_result'] = None
             try:
-                final_state = json.loads((Path(tmp) / 'state' / 'state.json').read_text(
-                    encoding='utf-8'))
-                record_data['state_battle_result'] = final_state.get('battle_result')
-            except (OSError, json.JSONDecodeError):
-                record_data['state_battle_result'] = None
+                final_state = json.loads((state_dir / 'state.json').read_text(encoding='utf-8'))
+                result = final_state.get('battle_result') if isinstance(final_state, dict) else None
+                if not isinstance(result, dict):
+                    raise ValueError('missing battle_result')
+                record_data['state_battle_result'] = result
+                ledger = json.loads((state_dir / 'battle_casualties.json').read_text(encoding='utf-8'))
+                record_data['battle_casualties'] = ledger
+                record_data['settlement_summary'] = bs.settlement_summary(
+                    result, ledger, since_ms=record_data['started_ts_ms'], side=player)
+            except (OSError, ValueError) as exc:
+                record_data['settlement_error'] = str(exc)
             try:
                 overlay = (Path(tmp) / 'state' / 'overlay.jsonl').read_text(encoding='utf-8')
                 record_data['overlay_thought_lines'] = sum(
@@ -573,18 +677,10 @@ async def run(seed: int, rounds: int, max_calls: int, display_index: int | None,
                                                ('ok', 'day', 'status', 'error')}
             except Exception:  # noqa: BLE001
                 record_data['final_status'] = None
-            if record:
-                try:
-                    record_data['recording_stop'] = await call('recording_stop', {}, 600)
-                except Exception as exc:  # noqa: BLE001
-                    record_data['recording_stop'] = {'error': f'{type(exc).__name__}: {exc}'}
-                try:
-                    record_data['recording_status_after_stop'] = await call('recording_status',
-                                                                            {}, 60)
-                except Exception:  # noqa: BLE001
-                    record_data['recording_status_after_stop'] = None
-                record_data['recording_validation'] = _validate_recording(ev, recording_backend or 'libobs')
-                record_data['recording_manifest'] = _manifest_files(rec_dir)
+        # The full decode can be slow. Release the game and its disk audio sink first.
+        if record:
+            record_data['recording_validation'] = _validate_recording(ev, recording_backend or 'libobs')
+            record_data['recording_manifest'] = _manifest_files(rec_dir)
     return record_data
 
 
@@ -596,18 +692,22 @@ def main() -> int:
     ap.add_argument('--max-seconds', type=float, default=1500.0,
                     help='wall-clock budget for the battle loop (recording safety)')
     ap.add_argument('--display-index', type=lambda s: None if s == 'default' else int(s),
-                    default=2, help='SDL display number, or default for normal offscreen placement')
+                    help='active SDL display index (omit or use default for off-screen placement)')
     ap.add_argument('--recording-backend', choices=('libobs', 'legacy'),
-                    help='explicit recorder selection (otherwise use the MCP default)')
+                    help='default: legacy for off-screen capture, libobs on an active display')
     ap.add_argument('--record', action='store_true', help='also exercise recording_start/stop')
     ap.add_argument('--grind', action='store_true', help='roll the long-battle preset')
     ap.add_argument('--grind-army', choices=sorted(bs.GRIND_ARMIES), default='random')
     ap.add_argument('--scale', type=int, default=1)
-    ap.add_argument('--scenario', default=None, help='explicit battle-only StartInfo JSON')
+    ap.add_argument('--side', choices=bs.SIDES, default='attacker', help='human-controlled side')
+    setup = ap.add_mutually_exclusive_group()
+    setup.add_argument('--scenario', help='explicit battle-only StartInfo JSON')
+    setup.add_argument('--mirror', action='store_true', help='copy the rolled attacker to both slots')
     args = ap.parse_args()
     record_data = asyncio.run(run(args.seed, args.rounds, args.max_calls, args.display_index,
                                   args.record, args.grind, args.grind_army, args.scale,
-                                  args.max_seconds, args.scenario, args.recording_backend))
+                                  args.max_seconds, args.scenario, args.recording_backend,
+                                  side=args.side, mirror=args.mirror))
     calls = record_data.get('calls') or []
     start = record_data.get('start') or {}
     started = start.get('ok') is True
@@ -651,25 +751,45 @@ def main() -> int:
     outcome_match = mcp_settlement_error is None
     recording_ok = True
     recording_validation = record_data.get('recording_validation') or {}
+    recording_problems = list(recording_validation.get('problems') or [])
     if args.record:
-        recording_ok = bool(recording_validation.get('ok'))
+        if record_data.get('schema_version', 1) >= 3:
+            if (record_data.get('recording_start') or {}).get('ok') is not True:
+                recording_problems.append('recording start not confirmed')
+            if (record_data.get('recording_active_before_orders') is not True or
+                    _recording_state(record_data.get('recording_status_after_start')) is not True):
+                recording_problems.append('recorder not active before orders')
+            if (record_data.get('recording_stop') or {}).get('ok') is not True:
+                recording_problems.append('recording stop not confirmed')
+            if _recording_state(record_data.get('recording_status_after_stop')) is not False:
+                recording_problems.append('recorder not confirmed inactive after stop')
+        recording_ok = recording_validation.get('ok') is True and not recording_problems
     # Keep the historical battle verdict reproducible for archived v1 evidence.
     cleanup_ok = True
     if record_data.get('schema_version', 1) >= 2 or 'process_check' in record_data:
         cleanup_ok = ((record_data.get('process_check') or {}).get('ok') is True
                       and (record_data.get('session_stop') or {}).get('ok') is True)
+    # v3 captures the first actual player and checks the per-creature ledger against the result.
+    player = bs.SIDES.index(args.side)
+    side_match = settled_result.get('my_side') == player
+    casualties_ok = True
+    if record_data.get('schema_version', 1) >= 3:
+        side_match = side_match and type(start.get('battle_side')) is int and start['battle_side'] == player
+        casualties_ok = bool(record_data.get('settlement_summary')) and not record_data.get('settlement_error')
     ok = (started and bool(calls) and ended and settled and not unknown_interrupt
-          and outcome_match and recording_ok and cleanup_ok)
+          and outcome_match and side_match and casualties_ok and recording_ok and cleanup_ok)
     verdict = {'ok': ok, 'started': started, 'calls': len(calls), 'ended': ended,
                'settled': settled, 'unknown_interrupt': unknown_interrupt,
                'mcp_outcomes': mcp_outcomes,
                'last_call_outcome': last_call_outcome,
                'settlement_outcome': settlement_outcome,
+               'side_match': side_match, 'casualties_ok': casualties_ok,
+               'settlement_error': record_data.get('settlement_error'),
                'outcome_match': outcome_match,
                'mcp_settlement_error': mcp_settlement_error,
                'cleanup_ok': cleanup_ok,
                'recording_ok': recording_ok,
-               'recording_problems': recording_validation.get('problems') or []}
+               'recording_problems': recording_problems}
     if not ok:
         print('VERDICT ' + json.dumps(verdict, ensure_ascii=False))
     return 0 if ok else 3

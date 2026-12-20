@@ -298,13 +298,12 @@ def specs(stamp: str, batch_root: Path, save_fixture: Path | None = None) -> lis
         'test_native_recording_e2e',
         [PY, '-X', 'utf8', ROOT / 'tests/live/test_native_recording_e2e.py',
          batch_root / 'out-native-recording-e2e', '--execute', '--default-path',
-         '--seconds', '30', '--display-index', '2', *save_args],
+         '--seconds', '30', *save_args],
         native_env(), 1800, [batch_root / 'out-native-recording-e2e']))
     tests.append(g(
         'test_native_default_lifecycle',
         [PY, '-X', 'utf8', ROOT / 'tests/live/test_native_default_lifecycle.py',
-         batch_root / 'out-native-default-lifecycle', '--execute', '--seconds', '5',
-         '--display-index', '2', *save_args],
+         batch_root / 'out-native-default-lifecycle', '--execute', '--seconds', '5', *save_args],
         native_env(), 2400, [batch_root / 'out-native-default-lifecycle']))
     return tests
 
